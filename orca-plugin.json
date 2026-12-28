@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agent-topology",
   "name": "分身实况",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "按项目与工作区展示 Orca 分身自动拓扑与只读实况时间线。",
   "engines": {
     "orca": ">=1.4.300"
