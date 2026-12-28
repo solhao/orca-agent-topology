@@ -1,0 +1,57 @@
+{
+  "manifestVersion": 2,
+  "id": "agent-topology",
+  "name": "分身实况",
+  "version": "0.1.0",
+  "description": "按项目与工作区展示 Orca 分身自动拓扑与只读实况时间线。",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "agent-topology",
+        "title": "分身实况",
+        "icon": {
+          "path": "M4 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M16 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M16 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M8 6h8M6 8v6a4 4 0 0 0 4 4h6",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel/index.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ]
+}
