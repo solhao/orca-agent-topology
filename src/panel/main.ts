@@ -1,8 +1,6 @@
 import {
   breadcrumbPath,
   buildTopologyGraph,
-  collectLineageIds,
-  computeEdgePath,
   eventsForNode,
   formatClockTime,
   formatDuration,
@@ -16,128 +14,67 @@ import {
   shortenPath,
   stateLabel,
   type NodeFilter,
-  type RectBox,
   type TopologyGraph,
   type TopologyNode
 } from '../model.ts'
 import type {
   AgentRecord,
-  SessionDetailResponse,
   SessionTimelineItem,
   TimelineEvent,
   TopologySnapshot
 } from '../protocol.ts'
 import '../protocol.ts'
 
-type ViewMode = 'graph' | 'list'
-type MobileView = 'list' | 'detail'
-
-interface UiState {
-  snapshot: TopologySnapshot | null
-  loading: boolean
-  refreshing: boolean
-  error: string | null
-  layout: 'wide' | 'narrow'
-  mobileView: MobileView
-  viewMode: ViewMode
-  userChoseViewMode: boolean
-  filter: NodeFilter
-  activeOnly: boolean
-  includeHistory: boolean
-  followFocus: boolean
-  lastFocusKey: string | null
-  selectedId: string | null
-  autoScrollPinned: boolean
-  collapsedIds: Set<string>
-  expandedMessages: Set<string>
-  detailLoadingId: string | null
-}
+import { bindTime, button, el, icon, refreshTimes } from './dom.ts'
+import { renderGraphView } from './graph.ts'
+import { createDetailFeed, createSnapshotFeed } from './refresh.ts'
 
 const rootEl = document.getElementById('app') as HTMLDivElement
-
-const state: UiState = {
-  snapshot: null,
-  loading: true,
+const split = window.matchMedia('(min-width: 720px)')
+const state = {
+  snapshot: null as TopologySnapshot | null,
   refreshing: false,
-  error: null,
-  layout: window.innerWidth >= 720 ? 'wide' : 'narrow',
-  mobileView: 'list',
-  viewMode: window.innerWidth >= 720 ? 'graph' : 'list',
-  userChoseViewMode: false,
-  filter: 'all',
+  error: null as string | null,
+  detailOpen: false,
+  filter: 'all' as NodeFilter,
   activeOnly: true,
   includeHistory: false,
   followFocus: true,
-  lastFocusKey: null,
-  selectedId: null,
+  selectedId: null as string | null,
   autoScrollPinned: true,
-  collapsedIds: new Set<string>(),
-  expandedMessages: new Set<string>(),
-  detailLoadingId: null
+  expandedTitle: false,
+  expandedMessages: new Set<string>()
 }
 
 let currentGraph: TopologyGraph | null = null
-let canvasResizeObserver: ResizeObserver | null = null
-let edgeRafId = 0
-let detailRequestSeq = 0
-
-const sessionDetailCache = new Map<string, SessionDetailResponse>()
-const sessionDetailSignatures = new Map<string, string>()
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag)
-  if (className) node.className = className
-  if (text !== undefined) node.textContent = text
-  return node
-}
-
-function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, className?: string): SVGElementTagNameMap[K] {
-  const node = document.createElementNS('http://www.w3.org/2000/svg', tag)
-  if (className) node.setAttribute('class', className)
-  return node
-}
+let disconnectGraph: (() => void) | undefined
+let lastSelection: string | null = null
+let topologyTop = 0
+let timelineTop = 0
+let readingAnchors: { id: string; offset: number }[] = []
+let headerTop = 0
+let deferredDetail = false
+const snapshots = createSnapshotFeed(
+  () => orca.plugin.request('topology.snapshot'),
+  applyIncomingSnapshot,
+  hasActiveTextSelection,
+  busy => {
+    state.refreshing = busy
+    rootEl.querySelector('[data-key="refresh"]')?.setAttribute('aria-busy', String(busy))
+  }
+)
+const details = createDetailFeed(
+  input => orca.plugin.request('session.detail', input),
+  () => {
+    if (hasActiveTextSelection()) deferredDetail = true
+    else renderDetailOnly()
+  },
+  () => Boolean(rootEl.querySelector('.detail-pane'))
+)
 
 function hasActiveTextSelection(): boolean {
   const selection = window.getSelection()
   return Boolean(selection && !selection.isCollapsed && selection.toString().trim().length > 0)
-}
-
-function makeChevronIcon(expanded: boolean): SVGSVGElement {
-  const svg = svgEl('svg', `tree-chevron${expanded ? ' open' : ''}`)
-  svg.setAttribute('width', '12')
-  svg.setAttribute('height', '12')
-  svg.setAttribute('viewBox', '0 0 12 12')
-  svg.setAttribute('fill', 'none')
-  svg.setAttribute('stroke', 'currentColor')
-  svg.setAttribute('stroke-width', '1.75')
-  svg.setAttribute('stroke-linecap', 'round')
-  svg.setAttribute('stroke-linejoin', 'round')
-  const path = svgEl('path')
-  path.setAttribute('d', 'M4.25 2.75 L7.75 6 L4.25 9.25')
-  svg.append(path)
-  return svg
-}
-
-function makeRefreshIcon(): SVGSVGElement {
-  const svg = svgEl('svg')
-  svg.setAttribute('width', '14')
-  svg.setAttribute('height', '14')
-  svg.setAttribute('viewBox', '0 0 24 24')
-  svg.setAttribute('fill', 'none')
-  svg.setAttribute('stroke', 'currentColor')
-  svg.setAttribute('stroke-width', '2')
-  svg.setAttribute('stroke-linecap', 'round')
-  svg.setAttribute('stroke-linejoin', 'round')
-  const path1 = svgEl('path')
-  path1.setAttribute('d', 'M21 12a9 9 0 1 1-2.64-6.36L21 8')
-  const path2 = svgEl('path')
-  path2.setAttribute('d', 'M21 3v5h-5')
-  svg.append(path1, path2)
-  return svg
 }
 
 function appendInlineTokens(target: HTMLElement, text: string): void {
@@ -231,686 +168,189 @@ function appendFormattedProse(target: HTMLElement, text: string): void {
   })
 }
 
-function detailSignature(detail: SessionDetailResponse): string {
-  const last = detail.items[detail.items.length - 1]
-  return [
-    detail.source,
-    detail.modelName ?? '',
-    detail.effort ?? '',
-    detail.items.length,
-    last?.id ?? '',
-    last?.status ?? '',
-    last?.text?.length ?? 0
-  ].join('|')
+function selectedAgent(): AgentRecord | null {
+  if (!state.selectedId || !currentGraph) return null
+  return currentGraph.nodeById.get(state.selectedId)?.agent ?? null
 }
 
-function getSelectedAgent(graph: TopologyGraph | null): AgentRecord | null {
-  if (!graph || !state.selectedId) return null
-  return graph.nodeById.get(state.selectedId)?.agent ?? null
+function saveScroll(): void {
+  topologyTop = rootEl.querySelector('.topo-scroll')?.scrollTop ?? topologyTop
+  headerTop = rootEl.querySelector('.detail-header')?.scrollTop ?? headerTop
+  const scroll = rootEl.querySelector<HTMLElement>('.timeline-scroll')
+  if (!scroll) return
+  timelineTop = scroll.scrollTop
+  readingAnchors = []
+  // A push may arrive before the scroll event from a user gesture.
+  if (state.autoScrollPinned && !scroll.dataset.jumping && !nearBottom(scroll)) {
+    state.autoScrollPinned = false
+  }
+  // Keep all visible anchors in case the first leaves the journal window.
+  if (!state.autoScrollPinned) {
+    const viewport = scroll.getBoundingClientRect()
+    for (const message of Array.from(scroll.querySelectorAll<HTMLElement>('[data-message-id]'))) {
+      const rect = message.getBoundingClientRect()
+      if (rect.top >= viewport.bottom) break
+      if (rect.bottom > viewport.top) {
+        readingAnchors.push({ id: message.dataset.messageId!, offset: rect.top - viewport.top })
+      }
+    }
+  }
+}
+
+function restoreDetailScroll(): void {
+  const header = rootEl.querySelector('.detail-header')
+  const scroll = rootEl.querySelector<HTMLElement>('.timeline-scroll')
+  if (header) header.scrollTop = headerTop
+  if (!scroll) return
+  if (state.autoScrollPinned) scroll.scrollTop = scroll.scrollHeight
+  else {
+    let top = timelineTop
+    for (const { id, offset } of readingAnchors) {
+      const anchor = scroll.querySelector(`[data-message-id="${CSS.escape(id)}"]`)
+      if (!anchor) continue
+      top = anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top - offset
+      break
+    }
+    scroll.scrollTop = top
+  }
+  updateJumpButtonVisibility(scroll)
+}
+
+function activeKey(): string | undefined {
+  return document.activeElement instanceof HTMLElement ? document.activeElement.dataset.key : undefined
+}
+
+function restoreFocus(key?: string): void {
+  if (!key) return
+  const target = rootEl.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`)
+  target?.focus({ preventScroll: true })
 }
 
 function renderDetailOnly(): void {
-  if (!state.snapshot || !currentGraph) return
-  const existing = rootEl.querySelector<HTMLElement>('.detail-pane')
-  if (!existing) {
-    render()
-    return
-  }
-  const prevScroll = existing.querySelector<HTMLElement>('.timeline-scroll')
-  const savedTop = prevScroll?.scrollTop ?? 0
-  const nextPane = renderDetailPane(state.snapshot, currentGraph, Date.now())
-  existing.replaceWith(nextPane)
-  const nextScroll = nextPane.querySelector<HTMLElement>('.timeline-scroll')
-  if (nextScroll) {
-    if (state.autoScrollPinned) {
-      requestAnimationFrame(() => {
-        nextScroll.scrollTop = nextScroll.scrollHeight
-        updateJumpButtonVisibility(nextPane, nextScroll)
-      })
-    } else {
-      nextScroll.scrollTop = savedTop
-      updateJumpButtonVisibility(nextPane, nextScroll)
-    }
-  }
+  const pane = rootEl.querySelector('.detail-pane')
+  if (!pane || !state.snapshot || !currentGraph) return
+  const key = activeKey()
+  saveScroll()
+  pane.replaceWith(renderDetailPane(state.snapshot, currentGraph, Date.now()))
+  restoreDetailScroll()
+  restoreFocus(key)
 }
 
-async function fetchSessionDetail(agent: AgentRecord, force = false): Promise<void> {
-  if (!agent.sessionId && !agent.orcaSessionId) return
-  const hasCached = sessionDetailCache.has(agent.id)
-  if (!hasCached && !force) {
-    state.detailLoadingId = agent.id
-    renderDetailOnly()
-  }
-  const seq = ++detailRequestSeq
-  try {
-    const detail = await orca.plugin.request('session.detail', {
-      agentId: agent.id,
-      sessionId: agent.sessionId,
-      orcaSessionId: agent.orcaSessionId
-    })
-    const prevSig = sessionDetailSignatures.get(agent.id)
-    const nextSig = detailSignature(detail)
-    sessionDetailCache.set(agent.id, detail)
-    sessionDetailSignatures.set(agent.id, nextSig)
-    if (state.detailLoadingId === agent.id) {
-      state.detailLoadingId = null
-    }
-    if (seq !== detailRequestSeq) return
-    if (state.selectedId === `agent:${agent.id}` && (prevSig !== nextSig || !hasCached)) {
-      if (!hasActiveTextSelection()) {
-        renderDetailOnly()
-      }
-    }
-  } catch {
-    if (state.detailLoadingId === agent.id) {
-      state.detailLoadingId = null
-      if (state.selectedId === `agent:${agent.id}` && !hasActiveTextSelection()) {
-        renderDetailOnly()
-      }
-    }
-  }
-}
-
-function ensureSelectedAgentDetail(force = false): void {
-  const agent = getSelectedAgent(currentGraph)
-  if (!agent) return
-  if (force || !sessionDetailCache.has(agent.id)) {
-    void fetchSessionDetail(agent, force)
-  }
-}
-
-function updateLayoutFromWidth(width: number): void {
-  const nextLayout = width >= 720 ? 'wide' : 'narrow'
-  if (nextLayout === state.layout) return
-  state.layout = nextLayout
-  if (!state.userChoseViewMode) {
-    state.viewMode = nextLayout === 'wide' ? 'graph' : 'list'
-  }
-  if (nextLayout === 'wide') {
-    state.mobileView = 'list'
-  }
-  render()
-}
-
-function selectNode(id: string, openDetailOnNarrow: boolean, scrollIntoView = false): void {
-  const changed = state.selectedId !== id
+function selectNode(id: string, inspect: boolean): void {
   state.selectedId = id
-  if (changed) {
-    state.autoScrollPinned = true
-  }
-  if (state.layout === 'narrow' && openDetailOnNarrow) {
-    state.mobileView = 'detail'
-  }
-  render(scrollIntoView)
-  if (changed) {
-    ensureSelectedAgentDetail(true)
-  }
+  if (inspect && !split.matches) state.detailOpen = true
+  render({ reveal: true, focusKey: state.detailOpen ? 'back' : id, sync: inspect })
+}
+
+function backToGraph(): void {
+  state.detailOpen = false
+  render({ reveal: true, focusKey: state.selectedId ?? undefined })
+}
+
+// An explicit jump should not silently land on a different agent just
+// because the focused one is outside the current status filter.
+function filteredFocus(snapshot: TopologySnapshot, graph: TopologyGraph): boolean {
+  if (state.filter === 'all') return false
+  if (snapshot.focusedAgentId) return !graph.nodeById.has('agent:' + snapshot.focusedAgentId)
+  return Boolean(snapshot.focusedWorkspaceId && !graph.nodeById.has('workspace:' + snapshot.focusedWorkspaceId))
 }
 
 function jumpToFocusedSession(): void {
-  if (!state.snapshot || !currentGraph) return
-  const focusTarget = resolveFocusSelection(
-    currentGraph,
-    state.snapshot.focusedWorkspaceId,
-    state.snapshot.focusedAgentId
-  )
-  if (!focusTarget) return
-  expandAncestorsFor(currentGraph, focusTarget)
-  selectNode(focusTarget, false, true)
+  const snapshot = state.snapshot
+  if (!snapshot || !currentGraph) return
+  if (filteredFocus(snapshot, currentGraph)) {
+    state.filter = 'all'
+    render({ follow: true, reveal: true })
+    return
+  }
+  const target = resolveFocusSelection(currentGraph, snapshot.focusedWorkspaceId, snapshot.focusedAgentId)
+  if (target) selectNode(target, false)
+  else render()
 }
 
-function drawTopologyEdges(
-  canvas: HTMLDivElement,
-  svg: SVGSVGElement,
-  graph: TopologyGraph,
-  lineage: Set<string>
-): void {
-  const base = canvas.getBoundingClientRect()
-  if (base.width === 0 && base.height === 0) return
-
-  const boxById = new Map<string, RectBox>()
-  const buttons = Array.from(canvas.querySelectorAll<HTMLElement>('[data-node-id]'))
-  for (const btn of buttons) {
-    const id = btn.dataset.nodeId
-    if (!id) continue
-    const rect = btn.getBoundingClientRect()
-    boxById.set(id, {
-      x: rect.left - base.left,
-      y: rect.top - base.top,
-      w: rect.width,
-      h: rect.height
-    })
-  }
-
-  svg.setAttribute('width', String(Math.ceil(canvas.scrollWidth)))
-  svg.setAttribute('height', String(Math.ceil(canvas.scrollHeight)))
-  svg.replaceChildren()
-
-  const defs = svgEl('defs')
-  const makeMarker = (id: string, active: boolean): SVGMarkerElement => {
-    const marker = svgEl('marker')
-    marker.setAttribute('id', id)
-    marker.setAttribute('viewBox', '0 0 8 8')
-    marker.setAttribute('markerUnits', 'userSpaceOnUse')
-    marker.setAttribute('refX', '7')
-    marker.setAttribute('refY', '4')
-    marker.setAttribute('markerWidth', active ? '10' : '8')
-    marker.setAttribute('markerHeight', active ? '10' : '8')
-    marker.setAttribute('orient', 'auto')
-    const arrow = svgEl('path', active ? 'topo-arrow active' : 'topo-arrow')
-    arrow.setAttribute('d', 'M 0 0.8 L 7.4 4 L 0 7.2 z')
-    marker.append(arrow)
-    return marker
-  }
-  defs.append(makeMarker('arrow-default', false), makeMarker('arrow-active', true))
-  svg.append(defs)
-
-  const hasSelection = lineage.size > 0
-  const orderedEdges = [...graph.edges].sort((a, b) => {
-    const aActive = lineage.has(a.fromId) && lineage.has(a.toId) ? 1 : 0
-    const bActive = lineage.has(b.fromId) && lineage.has(b.toId) ? 1 : 0
-    return aActive - bActive
-  })
-
-  for (const edge of orderedEdges) {
-    const fromBox = boxById.get(edge.fromId)
-    const toBox = boxById.get(edge.toId)
-    if (!fromBox || !toBox) continue
-    const isActive = lineage.has(edge.fromId) && lineage.has(edge.toId)
-    const classes = ['topo-edge']
-    if (edge.isHistory) classes.push('history')
-    if (isActive) classes.push('active')
-    else if (hasSelection) classes.push('dim')
-
-    const path = svgEl('path', classes.join(' '))
-    path.setAttribute('d', computeEdgePath(fromBox, toBox))
-    path.setAttribute('marker-end', isActive ? 'url(#arrow-active)' : 'url(#arrow-default)')
-    svg.append(path)
-
-    if (isActive) {
-      const startPort = svgEl('circle', 'topo-port')
-      startPort.setAttribute('cx', (fromBox.x + fromBox.w).toFixed(1))
-      startPort.setAttribute('cy', (fromBox.y + fromBox.h / 2).toFixed(1))
-      startPort.setAttribute('r', '3.8')
-      svg.append(startPort)
-    }
-  }
-}
-
-function renderTopBar(snapshot: TopologySnapshot | null): HTMLElement {
+function renderTopBar(snapshot: TopologySnapshot | null, graph: TopologyGraph | null): HTMLElement {
   const bar = el('header', 'top-bar')
-  const strip = el('div', 'summary-strip')
-
-  const counts = snapshot?.counts ?? {
-    working: 0,
-    attention: 0,
-    done: 0,
-    history: 0,
-    projects: 0,
-    workspaces: 0,
-    liveAgents: 0
-  }
-
-  const pills: { filter: NodeFilter; dot: string; label: string; count: number }[] = [
-    { filter: 'working', dot: 'working', label: '运行中', count: counts.working },
-    { filter: 'attention', dot: 'attention', label: '等你处理', count: counts.attention },
-    { filter: 'done', dot: 'done', label: '已完成', count: counts.done }
-  ]
-
-  for (const item of pills) {
-    const isActive = state.filter === item.filter
-    const isZero = item.count === 0 && !isActive
-    const classes = ['summary-pill']
-    if (isActive) classes.push('active')
-    if (isZero) classes.push('empty')
-    const btn = el('button', classes.join(' '))
-    btn.type = 'button'
-    btn.disabled = isZero
-    btn.title = isZero
-      ? `当前没有「${item.label}」分身`
-      : isActive
-        ? '点击取消状态筛选，显示全部'
-        : `仅筛选「${item.label}」分身`
-    btn.append(el('span', `status-dot ${item.dot}`))
-    btn.append(el('span', undefined, item.label))
-    btn.append(el('span', 'count', String(item.count)))
-    btn.addEventListener('click', () => {
-      state.filter = state.filter === item.filter ? 'all' : item.filter
-      render()
+  const filters = el('div', 'filters')
+  filters.setAttribute('role', 'group')
+  filters.setAttribute('aria-label', '按状态筛选')
+  const labels = { working: '运行中', attention: '待处理', done: '已完成' }
+  for (const kind of ['working', 'attention', 'done'] as const) {
+    const count = snapshot?.counts[kind] ?? 0
+    if (count >= 100) filters.classList.add('dense')
+    const active = state.filter === kind
+    const label = labels[kind]
+    const btn = button(kind, 'filter', active ? '取消筛选，显示全部状态' : `仅显示${label}分身`, () => {
+      state.filter = active ? 'all' : kind
+      render({ reveal: true })
     })
-    strip.append(btn)
+    btn.setAttribute('aria-pressed', String(active))
+    btn.disabled = !active && !count
+    btn.append(icon(active ? 'close' : kind), el('span', undefined, label), el('span', 'count', String(count)))
+    filters.append(btn)
   }
 
-  if (state.filter !== 'all') {
-    const clearBtn = el('button', 'filter-reset-btn', '显示全部')
-    clearBtn.type = 'button'
-    clearBtn.title = '清除当前状态筛选'
-    clearBtn.addEventListener('click', () => {
-      state.filter = 'all'
-      render()
-    })
-    strip.append(clearBtn)
+  function toggle(key: string, label: string, on: boolean, tip: string, action: () => void): HTMLButtonElement {
+    const btn = button(key, 'toggle', tip, action)
+    btn.setAttribute('aria-pressed', String(on))
+    const box = el('span', 'checkbox')
+    box.append(icon('check'))
+    btn.append(box, el('span', undefined, label))
+    return btn
   }
-
-  const actions = el('div', 'top-actions')
-  const refreshBtn = el('button', `icon-btn${state.refreshing ? ' spinning' : ''}`)
-  refreshBtn.type = 'button'
-  refreshBtn.title = '立即刷新（快捷键 R）'
-  refreshBtn.setAttribute('aria-label', '刷新')
-  refreshBtn.append(makeRefreshIcon())
-  refreshBtn.addEventListener('click', () => {
-    void fetchSnapshot(true)
-    ensureSelectedAgentDetail(true)
+  const controls = el('div', 'controls')
+  const activeTip = state.activeOnly && graph?.hiddenWorkspaceCount
+    ? `已隐藏 ${graph.hiddenWorkspaceCount} 个空闲工作区，点击显示全部` : '仅显示有会话或活动的工作区'
+  const active = toggle('active', '仅看活跃', state.activeOnly, activeTip, () => {
+    state.activeOnly = !state.activeOnly
+    render({ reveal: true })
   })
-  actions.append(refreshBtn)
-
-  bar.append(strip, actions)
-  return bar
-}
-
-function makeTogglePill(label: string, on: boolean, title: string, onClick: () => void): HTMLButtonElement {
-  const btn = el('button', `toggle-pill${on ? ' on' : ''}`)
-  btn.type = 'button'
-  btn.title = title
-  btn.setAttribute('aria-pressed', String(on))
-  btn.append(el('span', 'pill-dot'), el('span', undefined, label))
-  btn.addEventListener('click', onClick)
-  return btn
-}
-
-function renderToolbar(snapshot: TopologySnapshot | null, graph: TopologyGraph | null): HTMLElement {
-  const toolbar = el('div', 'topo-toolbar')
-
-  const seg = el('div', 'segmented')
-  seg.setAttribute('role', 'radiogroup')
-  seg.setAttribute('aria-label', '视图模式')
-
-  const modes: { key: ViewMode; label: string }[] = [
-    { key: 'graph', label: '拓扑图' },
-    { key: 'list', label: '树状列表' }
-  ]
-  for (const mode of modes) {
-    const btn = el('button', state.viewMode === mode.key ? 'on' : undefined, mode.label)
-    btn.type = 'button'
-    btn.setAttribute('role', 'radio')
-    btn.setAttribute('aria-checked', String(state.viewMode === mode.key))
-    btn.addEventListener('click', () => {
-      state.viewMode = mode.key
-      state.userChoseViewMode = true
-      render()
-    })
-    seg.append(btn)
-  }
-
-  const toggles = el('div', 'toolbar-toggles')
-  const hiddenCount = graph?.hiddenWorkspaceCount ?? 0
-  const totalWorkspaces = snapshot?.counts.workspaces ?? 0
-  const activeTip =
-    state.activeOnly && hiddenCount > 0
-      ? `当前仅显示活跃工作区（已隐藏 ${hiddenCount} 个空闲工作区），点击显示全部 ${totalWorkspaces} 个`
-      : '仅显示有会话或活动的工作区'
-
-  const historyCount = snapshot?.counts.history ?? 0
-  const historyLabel = historyCount > 0 ? `含历史 (${historyCount})` : '含历史'
-  const historySuppressed = state.includeHistory && state.filter !== 'all'
-  const historyTip = historySuppressed
-    ? '当前已按活跃状态筛选，历史会话暂不显示；清除顶部状态筛选即可查看'
-    : historyCount > 0
-      ? `包含近期 ${historyCount} 条已结束的历史会话`
-      : '包含近期已结束的历史会话'
-
-  const histPill = makeTogglePill(historyLabel, state.includeHistory, historyTip, () => {
+  const historyTip = state.filter !== 'all' ? '取消状态筛选后可显示历史会话'
+    : `显示 ${snapshot?.counts.history ?? 0} 条近期历史会话`
+  const history = toggle('history', '含历史', state.includeHistory && state.filter === 'all', historyTip, () => {
     state.includeHistory = !state.includeHistory
-    render()
+    render({ reveal: true })
   })
-  if (historySuppressed) histPill.classList.add('dim-note')
-
-  toggles.append(
-    makeTogglePill('仅看活跃', state.activeOnly, activeTip, () => {
-      state.activeOnly = !state.activeOnly
-      render()
-    }),
-    histPill,
-    makeTogglePill('跟随焦点', state.followFocus, '切换工作区或会话标签时自动定位并高亮链路', () => {
-      state.followFocus = !state.followFocus
-      if (state.followFocus) {
-        jumpToFocusedSession()
-      } else {
-        render()
-      }
-    })
-  )
-
-  const focusTarget =
-    snapshot && graph
-      ? resolveFocusSelection(graph, snapshot.focusedWorkspaceId, snapshot.focusedAgentId)
-      : null
-  if (focusTarget && focusTarget !== state.selectedId) {
-    const locateBtn = el('button', 'locate-btn', '回到当前')
-    locateBtn.type = 'button'
-    locateBtn.title = '快速定位到当前活跃会话（快捷键 F）'
-    locateBtn.addEventListener('click', () => jumpToFocusedSession())
-    toggles.append(locateBtn)
-  }
-
-  toolbar.append(seg, toggles)
-  return toolbar
-}
-
-function isLowSignalPrompt(text: string): boolean {
-  const clean = text.trim().toLowerCase()
-  return clean.length <= 3 || clean === '继续' || clean === 'approve' || clean === 'ok' || clean === 'yes'
-}
-
-function renderTopologyCard(
-  node: TopologyNode,
-  parentNode: TopologyNode | null,
-  selectedId: string | null,
-  lineage: Set<string>,
-  isContext: boolean,
-  now: number
-): HTMLButtonElement {
-  const classes = ['topo-node', `state-${node.state}`]
-  if (node.isHistoryOnly) classes.push('history')
-  if (isContext) classes.push('context')
-  if (lineage.has(node.id)) classes.push('lineage')
-  else if (lineage.size > 0) classes.push('dimmed')
-  if (selectedId === node.id) classes.push('selected')
-
-  const btn = el('button', classes.join(' '))
-  btn.type = 'button'
-  btn.dataset.nodeId = node.id
-  btn.setAttribute('aria-pressed', String(selectedId === node.id))
-
-  const top = el('div', 'node-top')
-  top.append(el('span', 'node-role', node.roleLabel))
-  if (node.isFocusedSession) {
-    top.append(el('span', 'node-tag focused-session', '当前会话'))
-  } else if (node.focused && node.kind === 'workspace') {
-    top.append(el('span', 'node-tag', '当前'))
-  } else if (node.kind === 'workspace' && node.sharedRepoCount > 1) {
-    top.append(el('span', 'node-tag parallel', `并行 ×${node.sharedRepoCount}`))
-  } else if (node.unread) {
-    top.append(el('span', 'node-tag', '未读'))
-  }
-  btn.append(top)
-
-  btn.append(el('span', 'node-title', node.title))
-
-  const stateRow = el('span', 'node-state-row')
-  stateRow.append(el('span', `status-dot ${node.state}`))
-  const statusCopy = stateLabel(node.state, node.rawState)
-  const timeSuffix = node.updatedAt ? ` · ${formatRelativeTime(node.updatedAt, now)}` : ''
-  stateRow.append(el('span', undefined, `${statusCopy}${timeSuffix}`))
-  btn.append(stateRow)
-
-  const showSubtitle =
-    node.subtitle &&
-    (node.kind !== 'agent' || node.agent?.taskTitle || !isLowSignalPrompt(node.subtitle))
-  if (showSubtitle && node.subtitle) {
-    const sub = el('span', 'node-subtitle', node.subtitle)
-    sub.title = node.subtitle
-    btn.append(sub)
-  }
-
-  const meta = el('div', 'node-meta')
-  // Avoid repeating parent workspace branch on child agent cards when identical.
-  const showBranch =
-    Boolean(node.branch) && (node.kind !== 'agent' || node.branch !== parentNode?.branch)
-  if (showBranch && node.branch) {
-    const branchChip = el('span', 'meta-chip mono', node.branch)
-    branchChip.title = `分支：${node.branch}`
-    meta.append(branchChip)
-  }
-  const runtimeChipText = node.modelLabel ?? node.engineLabel
-  if (runtimeChipText) {
-    const runtimeChip = el('span', `meta-chip mono${node.modelLabel ? ' model' : ''}`, runtimeChipText)
-    const fullTip = [node.engineLabel, node.agent?.modelName ?? node.modelLabel].filter(Boolean).join(' · ')
-    runtimeChip.title = fullTip || runtimeChipText
-    meta.append(runtimeChip)
-  }
-  if (node.hostBadge) {
-    meta.append(el('span', 'meta-chip', node.hostBadge))
-  }
-  if (meta.childElementCount > 0) {
-    btn.append(meta)
-  }
-
-  btn.addEventListener('click', () => selectNode(node.id, true))
-  return btn
-}
-
-function renderGraphView(graph: TopologyGraph, now: number): HTMLElement {
-  const scroll = el('div', 'topo-scroll')
-  const canvas = el('div', 'topo-canvas')
-  const svg = svgEl('svg', 'topo-edges')
-  svg.setAttribute('aria-hidden', 'true')
-
-  const colsEl = el('div', 'topo-cols')
-  const columnTitles = ['项目', '工作区', 'Agent 分身']
-  const lineage = collectLineageIds(graph, state.selectedId)
-
-  graph.columns.forEach((groups, layerIndex) => {
-    const col = el('div', 'topo-col')
-    const count = groups.reduce((acc, group) => acc + group.nodes.length, 0)
-    const head = el('div', 'topo-col-head')
-    head.append(el('span', undefined, columnTitles[layerIndex] ?? ''))
-    head.append(el('span', 'mono', String(count)))
-    col.append(head)
-
-    for (const group of groups) {
-      const groupEl = el('div', 'topo-group')
-      if (groups.length > 1 && group.label) {
-        groupEl.append(el('div', 'topo-group-label', group.label))
-      }
-      for (const node of group.nodes) {
-        const parentNode = node.parentId ? (graph.nodeById.get(node.parentId) ?? null) : null
-        groupEl.append(
-          renderTopologyCard(
-            node,
-            parentNode,
-            state.selectedId,
-            lineage,
-            graph.contextIds.has(node.id),
-            now
-          )
-        )
-      }
-      col.append(groupEl)
-    }
-    colsEl.append(col)
+  history.disabled = state.filter !== 'all'
+  if (snapshot?.counts.history) history.append(el('span', 'history-count', String(snapshot.counts.history)))
+  const follow = toggle('follow', '跟随焦点', state.followFocus, '切换工作区或标签时自动定位当前会话', () => {
+    state.followFocus = !state.followFocus
+    if (state.followFocus) jumpToFocusedSession()
+    else render()
   })
-
-  canvas.append(svg, colsEl)
-  scroll.append(canvas)
-
-  const redraw = () => {
-    cancelAnimationFrame(edgeRafId)
-    edgeRafId = requestAnimationFrame(() => {
-      drawTopologyEdges(canvas, svg, graph, lineage)
-    })
+  const locate = button('locate', 'icon-btn', '回到当前会话（F）', jumpToFocusedSession)
+  locate.setAttribute('aria-label', '回到当前会话')
+  if (snapshot && graph && filteredFocus(snapshot, graph)) {
+    locate.title = '清除筛选并回到当前会话（F）'
+  } else {
+    locate.disabled = !snapshot || !graph || !resolveFocusSelection(graph, snapshot.focusedWorkspaceId, snapshot.focusedAgentId)
   }
-  redraw()
-
-  if (canvasResizeObserver) {
-    canvasResizeObserver.disconnect()
+  locate.append(icon('locate'))
+  controls.append(active, history, follow)
+  const refresh = button('refresh', 'icon-btn', '立即刷新（R）', () => void snapshots.refresh())
+  refresh.setAttribute('aria-label', '刷新')
+  refresh.setAttribute('aria-busy', String(state.refreshing))
+  refresh.append(icon('refresh'))
+  if (state.detailOpen) {
+    const back = button('back', 'back-btn', '返回拓扑（Esc）', backToGraph)
+    back.append(icon('back'), el('span', undefined, '返回拓扑'))
+    bar.append(back, el('span', 'read-only', '只读实况'), refresh)
+  } else {
+    bar.append(filters, controls, locate, refresh)
   }
-  canvasResizeObserver = new ResizeObserver(redraw)
-  canvasResizeObserver.observe(canvas)
-
-  return scroll
-}
-
-function renderTreeView(graph: TopologyGraph, now: number): HTMLElement {
-  const container = el('div', 'tree-list')
-  const lineage = collectLineageIds(graph, state.selectedId)
-  const rootProjects = graph.columns[0].flatMap((group) => group.nodes)
-
-  const renderAgentRows = (agents: readonly TopologyNode[], indentLevel: 1 | 2): HTMLElement => {
-    const list = el('div', `tree-items level-${indentLevel}`)
-    for (const agentNode of agents) {
-      const rowClasses = ['tree-item', `state-${agentNode.state}`]
-      if (state.selectedId === agentNode.id) rowClasses.push('selected')
-      if (agentNode.isHistoryOnly) rowClasses.push('history')
-      if (graph.contextIds.has(agentNode.id)) rowClasses.push('context')
-
-      const row = el('button', rowClasses.join(' '))
-      row.type = 'button'
-      row.dataset.nodeId = agentNode.id
-
-      const line1 = el('div', 'tree-item-top')
-      line1.append(
-        el('span', `status-dot ${agentNode.state}`),
-        el('span', 'tree-item-title', agentNode.title)
-      )
-      if (agentNode.isFocusedSession) {
-        line1.append(el('span', 'tree-focus-dot', '当前'))
-      }
-      if (agentNode.updatedAt) {
-        line1.append(el('span', 'tree-item-time', formatRelativeTime(agentNode.updatedAt, now)))
-      }
-      row.append(line1)
-
-      const metaParts: string[] = [stateLabel(agentNode.state, agentNode.rawState)]
-      const runtime = agentNode.modelLabel ?? agentNode.engineLabel
-      if (runtime) metaParts.push(runtime)
-      row.append(el('div', 'tree-item-meta', metaParts.join(' · ')))
-
-      row.addEventListener('click', () => selectNode(agentNode.id, true))
-      list.append(row)
-    }
-    return list
-  }
-
-  for (const projectNode of rootProjects) {
-    const group = el('section', 'tree-group')
-    const workspaces = graph.childrenById.get(projectNode.id) ?? []
-
-    // Single-workspace project: merge into one crisp header ("chat" or "agent-harness / mini-agent")
-    if (workspaces.length <= 1) {
-      const wsNode = workspaces[0] ?? null
-      const primaryNode = wsNode ?? projectNode
-      const collapsed = state.collapsedIds.has(primaryNode.id)
-      const agents = wsNode ? (graph.childrenById.get(wsNode.id) ?? []) : []
-
-      const labelText =
-        wsNode && wsNode.title !== projectNode.title
-          ? `${projectNode.title} / ${wsNode.title}`
-          : projectNode.title
-
-      const headClasses = ['tree-group-head']
-      if (state.selectedId === primaryNode.id || state.selectedId === projectNode.id) {
-        headClasses.push('selected')
-      } else if (lineage.has(primaryNode.id) || lineage.has(projectNode.id)) {
-        headClasses.push('lineage')
-      }
-
-      const head = el('button', headClasses.join(' '))
-      head.type = 'button'
-      head.dataset.nodeId = primaryNode.id
-
-      const caret = el('span', 'tree-caret')
-      caret.append(makeChevronIcon(!collapsed))
-      caret.addEventListener('click', (event) => {
-        event.stopPropagation()
-        if (state.collapsedIds.has(primaryNode.id)) state.collapsedIds.delete(primaryNode.id)
-        else state.collapsedIds.add(primaryNode.id)
-        render()
-      })
-
-      head.append(caret, el('span', 'tree-group-title', labelText))
-      if (agents.length > 0) {
-        head.append(el('span', 'tree-group-count', String(agents.length)))
-      }
-      head.addEventListener('click', () => selectNode(primaryNode.id, true))
-      group.append(head)
-
-      if (!collapsed && agents.length > 0) {
-        group.append(renderAgentRows(agents, 1))
-      }
-      container.append(group)
-      continue
-    }
-
-    // Multi-workspace project: quiet project heading + indented workspace subheaders
-    const projCollapsed = state.collapsedIds.has(projectNode.id)
-    const projHeadClasses = ['tree-group-head']
-    if (state.selectedId === projectNode.id) projHeadClasses.push('selected')
-    else if (lineage.has(projectNode.id)) projHeadClasses.push('lineage')
-
-    const projHead = el('button', projHeadClasses.join(' '))
-    projHead.type = 'button'
-    projHead.dataset.nodeId = projectNode.id
-
-    const projCaret = el('span', 'tree-caret')
-    projCaret.append(makeChevronIcon(!projCollapsed))
-    projCaret.addEventListener('click', (event) => {
-      event.stopPropagation()
-      if (state.collapsedIds.has(projectNode.id)) state.collapsedIds.delete(projectNode.id)
-      else state.collapsedIds.add(projectNode.id)
-      render()
-    })
-    projHead.append(projCaret, el('span', 'tree-group-title', projectNode.title))
-    projHead.addEventListener('click', () => selectNode(projectNode.id, true))
-    group.append(projHead)
-
-    if (!projCollapsed) {
-      for (const wsNode of workspaces) {
-        const wsCollapsed = state.collapsedIds.has(wsNode.id)
-        const wsAgents = graph.childrenById.get(wsNode.id) ?? []
-        const wsHeadClasses = ['tree-subhead']
-        if (state.selectedId === wsNode.id) wsHeadClasses.push('selected')
-        else if (lineage.has(wsNode.id)) wsHeadClasses.push('lineage')
-
-        const wsHead = el('button', wsHeadClasses.join(' '))
-        wsHead.type = 'button'
-        wsHead.dataset.nodeId = wsNode.id
-
-        const wsCaret = el('span', 'tree-caret')
-        wsCaret.append(makeChevronIcon(!wsCollapsed))
-        wsCaret.addEventListener('click', (event) => {
-          event.stopPropagation()
-          if (state.collapsedIds.has(wsNode.id)) state.collapsedIds.delete(wsNode.id)
-          else state.collapsedIds.add(wsNode.id)
-          render()
-        })
-        wsHead.append(wsCaret, el('span', 'tree-subhead-title', wsNode.title))
-        if (wsAgents.length > 0) {
-          wsHead.append(el('span', 'tree-group-count', String(wsAgents.length)))
-        }
-        wsHead.addEventListener('click', () => selectNode(wsNode.id, true))
-        group.append(wsHead)
-
-        if (!wsCollapsed && wsAgents.length > 0) {
-          group.append(renderAgentRows(wsAgents, 2))
-        }
-      }
-    }
-
-    container.append(group)
-  }
-
-  return container
+  return bar
 }
 
 function renderMessageCard(item: SessionTimelineItem, now: number): HTMLElement {
   const isUser = item.kind === 'user'
   const card = el('article', isUser ? 'feed-user' : 'feed-assistant')
-  const head = el('div', isUser ? 'feed-user-head' : 'feed-assistant-head')
-  if (isUser) {
-    head.append(
-      el('span', 'feed-user-who', '你'),
-      el('span', 'timeline-card-time mono', formatClockTime(item.timestamp))
-    )
-  } else {
-    head.append(
-      el('span', 'feed-clock mono', formatClockTime(item.timestamp)),
-      el('span', 'timeline-card-time', formatRelativeTime(item.timestamp, now))
-    )
-  }
+  card.dataset.messageId = item.id
+  const head = el('div', 'message-head')
+  const clock = el('span', 'timeline-card-time', item.timestamp > 0 ? formatClockTime(item.timestamp) : '—')
+  if (item.timestamp > 0) bindTime(clock, now, at => formatRelativeTime(item.timestamp, at), 'title')
+  head.append(el('span', 'message-role', isUser ? '你' : '模型回复'), clock)
   card.append(head)
 
-  const rawText = item.text ?? ''
+  const rawText = item.text
   const maxPreview = isUser ? 300 : 680
   const isLong = rawText.length > maxPreview
   const expanded = state.expandedMessages.has(item.id)
@@ -921,8 +361,11 @@ function renderMessageCard(item: SessionTimelineItem, now: number): HTMLElement 
   card.append(prose)
 
   if (isLong) {
-    const toggle = el('button', 'expand-link', expanded ? '收起内容' : `展开全文（共 ${rawText.length} 字）`)
+    const label = item.truncated ? '展开预览（内容已截断）' : `展开全文（共 ${rawText.length} 字）`
+    const toggle = el('button', 'expand-link', expanded ? '收起内容' : label)
     toggle.type = 'button'
+    toggle.dataset.key = 'expand:' + item.id
+    toggle.setAttribute('aria-expanded', String(expanded))
     toggle.addEventListener('click', () => {
       if (state.expandedMessages.has(item.id)) state.expandedMessages.delete(item.id)
       else state.expandedMessages.add(item.id)
@@ -930,6 +373,9 @@ function renderMessageCard(item: SessionTimelineItem, now: number): HTMLElement 
       renderDetailOnly()
     })
     card.append(toggle)
+  }
+  if (item.truncated && (!isLong || expanded)) {
+    card.append(el('span', 'timeline-card-time', '内容已截断，仅显示部分消息'))
   }
 
   return card
@@ -955,17 +401,14 @@ function dedupeStatusEvents(events: readonly TimelineEvent[]): TimelineEvent[] {
 }
 
 function renderStatusEventCards(events: readonly TimelineEvent[], now: number): HTMLElement[] {
-  const deduped = dedupeStatusEvents(events)
-  return deduped.map((evt) => {
+  return events.map((evt) => {
     const card = el('article', `timeline-card ${evt.state}`)
     const head = el('div', 'timeline-card-head')
     const who = el('span', 'timeline-card-who')
-    who.append(el('span', `status-dot ${evt.state}`), el('span', undefined, evt.agentTitle))
-    const time = el(
-      'span',
-      'timeline-card-time mono',
-      `${formatClockTime(evt.timestamp)} · ${formatRelativeTime(evt.timestamp, now)}`
-    )
+    who.append(icon(evt.state), el('span', undefined, evt.agentTitle))
+    const time = el('span', 'timeline-card-time mono')
+    const clock = formatClockTime(evt.timestamp)
+    bindTime(time, now, at => `${clock} · ${formatRelativeTime(evt.timestamp, at)}`)
     head.append(who, time)
 
     const prevCopy = evt.previousState ? `${stateLabel(evt.previousState)} → ` : ''
@@ -982,43 +425,33 @@ function renderStatusEventCards(events: readonly TimelineEvent[], now: number): 
   })
 }
 
-function updateJumpButtonVisibility(pane: HTMLElement, scrollEl: HTMLElement): void {
-  const btn = pane.querySelector<HTMLButtonElement>('.jump-latest-btn')
-  if (!btn) return
-  const distFromBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight
-  const show = !state.autoScrollPinned && distFromBottom > 64
-  btn.classList.toggle('visible', show)
+function nearBottom(scroll: HTMLElement): boolean {
+  return scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 44
+}
+
+function updateJumpButtonVisibility(scroll: HTMLElement): void {
+  const btn = scroll.parentElement?.querySelector<HTMLButtonElement>('.jump-latest-btn')
+  if (btn) btn.hidden = state.autoScrollPinned || nearBottom(scroll)
+}
+
+function emptyState(title: string, explanation: string, label?: string, action?: () => void): HTMLElement {
+  const empty = el('div', 'empty-state')
+  empty.setAttribute('role', 'status')
+  empty.append(icon('network'), el('div', 'empty-title', title), el('div', 'empty-desc', explanation))
+  if (label && action) {
+    const btn = button('recover', 'empty-action', label, action)
+    btn.textContent = label
+    empty.append(btn)
+  }
+  return empty
 }
 
 function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now: number): HTMLElement {
   const pane = el('section', 'detail-pane')
   pane.setAttribute('aria-label', '只读实况详情')
-
-  const backBar = el('div', 'detail-back-bar')
-  const backBtn = el('button', 'back-btn', '← 返回拓扑')
-  backBtn.type = 'button'
-  backBtn.addEventListener('click', () => {
-    state.mobileView = 'list'
-    render()
-  })
-  backBar.append(backBtn, el('span', 'node-role', '只读实况'))
-  pane.append(backBar)
-
-  const selected = state.selectedId ? graph.nodeById.get(state.selectedId) : undefined
-  if (!selected) {
-    const empty = el('div', 'empty-state')
-    empty.append(
-      el('div', 'empty-title', '选择一个项目、工作区或分身'),
-      el('div', 'empty-desc', '点击左侧任意节点查看它的工作区归属、实时对话与工具步骤。')
-    )
-    pane.append(empty)
-    return pane
-  }
-
-  const cachedDetail = selected.agent ? sessionDetailCache.get(selected.agent.id) ?? null : null
-  const isDetailLoading = selected.agent !== undefined && state.detailLoadingId === selected.agent.id
-  const hasJournal = Boolean(cachedDetail && cachedDetail.source === 'journal' && cachedDetail.items.length > 0)
-
+  const selected = graph.nodeById.get(state.selectedId!)!
+  const detail = details.current?.detail
+  const detailFailed = details.current?.failed
   const header = el('div', 'detail-header')
 
   // Breadcrumb: show only ancestor chain (deduplicated when folder workspace == project name)
@@ -1036,37 +469,59 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
   }
   if (dedupedAncestors.length > 0) {
     dedupedAncestors.forEach((item, index) => {
-      if (index > 0) crumb.append(el('span', 'crumb-sep', '›'))
+      if (index > 0) crumb.append(icon('next'))
       const jump = el('button', undefined, item.title)
+      jump.title = item.title
+      jump.dataset.key = 'crumb:' + item.id
       jump.type = 'button'
       jump.addEventListener('click', () => selectNode(item.id, true))
       crumb.append(jump)
     })
-    crumb.append(el('span', 'crumb-sep', '›'), el('span', 'crumb-role', selected.roleLabel))
+    crumb.append(icon('next'), el('span', 'crumb-role', selected.roleLabel))
   } else {
     crumb.append(el('span', 'crumb-role', selected.roleLabel))
   }
   header.append(crumb)
 
   const titleRow = el('div', 'detail-title-row')
-  titleRow.append(el('h2', 'detail-title', selected.title))
+  const title = el('h2', 'detail-title')
+  title.title = selected.title
+  if (selected.title.length > 20) {
+    const expand = button('title', '', state.expandedTitle ? '收起名称' : '显示完整名称', () => {
+      state.expandedTitle = !state.expandedTitle
+      renderDetailOnly()
+    })
+    expand.setAttribute('aria-expanded', String(state.expandedTitle))
+    expand.append(el('span', undefined, selected.title), icon('down'))
+    title.append(expand)
+  } else {
+    title.textContent = selected.title
+  }
+  titleRow.append(title)
   const badge = el('span', `state-badge ${selected.state}`)
-  badge.append(el('span', `status-dot ${selected.state}`))
+  badge.append(icon(selected.state))
   badge.append(el('span', undefined, stateLabel(selected.state, selected.rawState)))
   titleRow.append(badge)
   header.append(titleRow)
 
   const metaGrid = el('div', 'detail-meta-grid')
-  const addChip = (label: string, value: string, monospace = false, titleText?: string) => {
+  const addChip = (label: string, value: string | ((at: number) => string), monospace = false, titleText?: string) => {
     const chip = el('span', `detail-chip${monospace ? ' mono' : ''}`)
-    if (titleText) chip.title = titleText
     if (label) chip.append(el('span', 'label', label))
-    chip.append(document.createTextNode(value))
+    const text = el('span', 'chip-value')
+    if (typeof value === 'string') {
+      chip.title = titleText ?? value
+      text.textContent = value
+    } else {
+      bindTime(text, now, value)
+      bindTime(chip, now, value, 'title')
+    }
+    chip.append(text)
     metaGrid.append(chip)
   }
 
-  const fullModel = cachedDetail?.modelName ?? selected.agent?.modelName ?? null
-  const effort = cachedDetail?.effort ?? selected.agent?.effort ?? null
+  const fullModel = detail?.modelName ?? selected.agent?.modelName ?? null
+  const effort = detail?.effort ?? selected.agent?.effort ?? null
   const displayModel = shortModelName(fullModel)
   if (selected.engineLabel || displayModel) {
     const modelPart = displayModel ? (effort ? `${displayModel} (${effort})` : displayModel) : null
@@ -1084,8 +539,9 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
   }
   if (selected.agent) {
     const agent = selected.agent
-    if ((agent.state === 'working' || agent.state === 'attention') && agent.stateStartedAt) {
-      addChip('已持续', formatDuration(now - agent.stateStartedAt) ?? '刚刚')
+    const started = agent.stateStartedAt
+    if ((agent.state === 'working' || agent.state === 'attention') && started) {
+      addChip('已持续', at => formatDuration(at - started) ?? '刚刚')
     }
     const tokenText = formatTokens(agent.totalTokens)
     if (tokenText) {
@@ -1103,8 +559,9 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
     if (selected.workspace.terminalCount > 0) {
       addChip('终端', String(selected.workspace.terminalCount), true)
     }
-    if (selected.workspace.lastActivityAt) {
-      addChip('最近活动', formatRelativeTime(selected.workspace.lastActivityAt, now))
+    const lastActivity = selected.workspace.lastActivityAt
+    if (lastActivity) {
+      addChip('最近活动', at => formatRelativeTime(lastActivity, at))
     }
   } else if (selected.project) {
     const childWorkspaces = graph.childrenById.get(selected.id) ?? []
@@ -1122,8 +579,9 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
 
   if (selected.agent?.taskTitle) {
     const taskBox = el('div', 'task-banner')
+    taskBox.title = selected.agent.taskTitle
     taskBox.append(
-      el('div', 'task-label', '派发任务'),
+      el('span', 'task-label', '任务'),
       el('div', undefined, selected.agent.taskTitle)
     )
     header.append(taskBox)
@@ -1131,57 +589,40 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
 
   pane.append(header)
 
-  const chatMessages =
-    hasJournal && cachedDetail
-      ? cachedDetail.items.filter((item) => item.kind === 'user' || item.kind === 'assistant')
-      : []
-
   const scrollWrap = el('div', 'timeline-wrap')
   const timelineScroll = el('div', 'timeline-scroll')
+  timelineScroll.tabIndex = 0
+  timelineScroll.dataset.key = 'timeline'
+  timelineScroll.setAttribute('role', 'region')
+  timelineScroll.setAttribute('aria-label', selected.agent ? '对话实况' : '下属节点与动态')
 
-  if (selected.kind === 'agent' && selected.agent) {
-    if (isDetailLoading && !cachedDetail) {
-      timelineScroll.append(el('div', 'feed-loading', '正在读取会话实况…'))
-    } else if (chatMessages.length > 0) {
+  if (selected.agent) {
+    const messages = detail?.items.filter(item => item.kind === 'user' || item.kind === 'assistant') ?? []
+    if (detailFailed) {
+      const warning = el('div', 'warning-strip', detail ? '实况更新失败，保留上次内容。' : '暂时无法读取对话实况。')
+      const retry = button('retry-detail', 'text-btn', '重新读取会话', () => void details.refresh())
+      retry.textContent = '重试'
+      warning.append(retry)
+      pane.append(warning)
+    }
+    if (messages.length) {
       const feedMeta = el('div', 'feed-meta-row')
-      feedMeta.append(el('span', 'section-caption', `对话实况（${chatMessages.length} 条）`))
-      if (selected.state === 'working') {
-        const live = el('span', 'timeline-live-note')
-        live.append(el('span', 'status-dot working'), el('span', undefined, '实时同步'))
-        feedMeta.append(live)
+      feedMeta.append(el('span', 'section-caption', `对话实况 · ${messages.length} 条`))
+      if (!state.detailOpen) feedMeta.append(el('span', 'read-only', '只读'))
+      pane.append(feedMeta)
+      for (const msg of messages) timelineScroll.append(renderMessageCard(msg, now))
+      if (selected.state === 'working' && !detailFailed) {
+        const working = el('div', 'chat-working')
+        working.append(icon('working'), el('span', undefined, '正在处理，回复将自动同步'))
+        timelineScroll.append(working)
       }
-      timelineScroll.append(feedMeta)
-
-      for (const msg of chatMessages) {
-        timelineScroll.append(renderMessageCard(msg, now))
-      }
-
-      if (selected.state === 'working') {
-        const workingStrip = el('div', 'chat-working-strip')
-        const left = el('span', 'chat-working-left')
-        left.append(el('span', 'status-dot working'), el('span', undefined, '模型正在处理中，稍后输出新回复…'))
-        workingStrip.append(left)
-        timelineScroll.append(workingStrip)
-      }
-    } else {
-      const empty = el('div', 'empty-state')
-      const createdInfo = selected.agent.createdAt
-        ? `会话创建于 ${formatRelativeTime(selected.agent.createdAt, now)}。`
-        : ''
-      const title =
-        selected.state === 'working'
-          ? '正在等待模型输出回复…'
-          : selected.agent.isHistoryOnly
-            ? '该历史会话暂无对话记录'
-            : '暂无对话记录'
-      const desc =
-        selected.state === 'working'
-          ? '分身正在处理中，模型生成回复后会自动同步到此处。'
-          : selected.agent.isHistoryOnly
-            ? `${createdInfo}该历史会话未保留本地结构化对话正文。`
-            : `${createdInfo}当前会话尚未产生对话记录，或该终端分身未写入结构化日志。`
-      empty.append(el('div', 'empty-title', title), el('div', 'empty-desc', desc))
-      timelineScroll.append(empty)
+    } else if (details.current && !detail && !detailFailed) {
+      timelineScroll.append(el('div', 'feed-loading', '正在读取会话实况…'))
+    } else if (!detailFailed) {
+      const waiting = selected.state === 'working' && details.current
+      const hint = selected.isHistoryOnly ? '这条历史会话没有保留本地对话正文。'
+        : waiting ? '有新回复时会自动显示在这里。' : '会话尚未产生消息，或本地没有可读取的对话记录。'
+      timelineScroll.append(emptyState(waiting ? '等待模型回复' : '暂无对话记录', hint))
     }
   } else {
     const children = graph.childrenById.get(selected.id) ?? []
@@ -1193,8 +634,10 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
       for (const child of children) {
         const row = el('button', 'child-row')
         row.type = 'button'
+        row.dataset.key = 'child:' + child.id
+        row.title = child.title
         const left = el('div', 'child-row-left')
-        left.append(el('span', `status-dot ${child.state}`))
+        left.append(icon(child.state))
         const meta = el('div', 'child-row-meta')
         meta.append(el('span', 'child-row-title', child.title))
         const subText = child.subtitle ?? (child.branch ? `分支 ${child.branch}` : null)
@@ -1206,7 +649,7 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
         const rightText = [stateLabel(child.state, child.rawState), child.modelLabel ?? child.engineLabel]
           .filter(Boolean)
           .join(' · ')
-        rightWrap.append(el('span', 'node-role', rightText), el('span', 'child-chevron', '›'))
+        rightWrap.append(el('span', 'node-role', rightText), icon('next'))
         row.append(left, rightWrap)
         row.addEventListener('click', () => selectNode(child.id, true))
         list.append(row)
@@ -1214,350 +657,237 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
       timelineScroll.append(list)
     }
 
-    const deduped = dedupeStatusEvents(eventsForNode(snapshot, selected, 'brief'))
+    const deduped = dedupeStatusEvents(eventsForNode(snapshot, selected)).slice(-16)
     if (deduped.length > 0) {
       timelineScroll.append(el('div', 'feed-divider', `下属最近动态（${deduped.length}）`))
-      for (const card of renderStatusEventCards(deduped.slice(-16), now)) {
+      for (const card of renderStatusEventCards(deduped, now)) {
         timelineScroll.append(card)
       }
-    } else {
-      const empty = el('div', 'empty-state')
-      empty.append(
-        el('div', 'empty-title', '点击上方任意分身查看详细实况'),
-        el('div', 'empty-desc', '进入分身节点即可查看真实对话、工具调用与文件改动。')
-      )
-      timelineScroll.append(empty)
+    } else if (!children.length) {
+      timelineScroll.append(emptyState(
+        selected.project ? '暂无工作区' : '暂无分身',
+        selected.project ? '在此项目中创建工作区后，将在这里显示。' : '在此工作区开启会话后，将在这里显示。'
+      ))
     }
   }
 
-  const jumpBtn = el('button', 'jump-latest-btn', '↓ 回到最新')
-  jumpBtn.type = 'button'
-  jumpBtn.addEventListener('click', () => {
-    state.autoScrollPinned = true
-    timelineScroll.scrollTo({ top: timelineScroll.scrollHeight, behavior: 'smooth' })
-    jumpBtn.classList.remove('visible')
-  })
-
-  timelineScroll.addEventListener(
-    'scroll',
-    () => {
-      const dist = timelineScroll.scrollHeight - timelineScroll.scrollTop - timelineScroll.clientHeight
-      state.autoScrollPinned = dist < 44
-      updateJumpButtonVisibility(pane, timelineScroll)
-    },
-    { passive: true }
-  )
-
-  scrollWrap.append(timelineScroll, jumpBtn)
+  scrollWrap.append(timelineScroll)
+  if (selected.agent) {
+    const jump = button('latest', 'jump-latest-btn', '回到最新消息', () => {
+      state.autoScrollPinned = true
+      timelineScroll.dataset.jumping = 'true'
+      timelineScroll.scrollTo({
+        top: timelineScroll.scrollHeight,
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+      })
+      timelineScroll.focus({ preventScroll: true })
+      jump.hidden = true
+    })
+    jump.hidden = true
+    jump.append(icon('down'), el('span', undefined, '回到最新'))
+    scrollWrap.append(jump)
+    const trackScroll = () => {
+      if (!timelineScroll.isConnected || timelineScroll.dataset.jumping) return
+      state.autoScrollPinned = nearBottom(timelineScroll)
+      updateJumpButtonVisibility(timelineScroll)
+    }
+    timelineScroll.addEventListener('scroll', trackScroll, { passive: true })
+    timelineScroll.addEventListener('scrollend', () => {
+      delete timelineScroll.dataset.jumping
+      trackScroll()
+    })
+  }
   pane.append(scrollWrap)
   return pane
 }
 
-function renderFooter(
-  snapshot: TopologySnapshot | null,
-  graph: TopologyGraph | null,
-  now: number
-): HTMLElement {
+function renderFooter(snapshot: TopologySnapshot | null, now: number): HTMLElement {
   const footer = el('footer', 'footer-bar')
-  const keys = el('div')
-  keys.append(
-    el('span', 'kbd', '↑↓←→'),
-    document.createTextNode(' 导航  '),
-    el('span', 'kbd', 'F'),
-    document.createTextNode(' 当前  '),
-    el('span', 'kbd', 'R'),
-    document.createTextNode(' 刷新')
-  )
-  let meta = '只读视图'
-  if (snapshot) {
-    const visibleProjects = graph ? graph.columns[0].reduce((sum, g) => sum + g.nodes.length, 0) : snapshot.counts.projects
-    const visibleWorkspaces = graph ? graph.columns[1].reduce((sum, g) => sum + g.nodes.length, 0) : snapshot.counts.workspaces
-    const projPart =
-      visibleProjects < snapshot.counts.projects
-        ? `${visibleProjects}/${snapshot.counts.projects} 项目`
-        : `${snapshot.counts.projects} 项目`
-    const wsPart =
-      visibleWorkspaces < snapshot.counts.workspaces
-        ? `${visibleWorkspaces}/${snapshot.counts.workspaces} 工作区`
-        : `${snapshot.counts.workspaces} 工作区`
-    const filterName =
-      state.filter === 'working'
-        ? '筛选：运行中'
-        : state.filter === 'attention'
-          ? '筛选：等你处理'
-          : state.filter === 'done'
-            ? '筛选：已完成'
-            : null
-    meta = [filterName, `${projPart} · ${wsPart}`, `更新于 ${formatRelativeTime(snapshot.generatedAt, now)}`]
-      .filter(Boolean)
-      .join(' · ')
+  const keys = el('div', 'shortcuts')
+  for (const [key, label] of [['↑↓←→', '导航'], ['Enter', '详情'], ['F', '当前会话'], ['R', '刷新']]) {
+    keys.append(el('kbd', undefined, key), el('span', undefined, label))
   }
-  footer.append(keys, el('span', undefined, meta))
+  const updated = el('span', undefined, '只读')
+  if (snapshot) bindTime(updated, now, at => `只读 · 更新于${formatRelativeTime(snapshot.generatedAt, at)}`)
+  footer.append(keys, updated)
   return footer
 }
 
-function expandAncestorsFor(graph: TopologyGraph, nodeId: string): void {
-  let cursor = graph.nodeById.get(nodeId)?.parentId ?? null
-  while (cursor) {
-    state.collapsedIds.delete(cursor)
-    cursor = graph.nodeById.get(cursor)?.parentId ?? null
-  }
-}
-
-function applyIncomingSnapshot(snapshot: TopologySnapshot): void {
-  state.snapshot = snapshot
-  state.loading = false
-  state.error = null
-
-  const nextFocusKey = `${snapshot.focusedWorkspaceId ?? ''}|${snapshot.focusedAgentId ?? ''}`
-  const focusChanged = nextFocusKey !== '|' && nextFocusKey !== state.lastFocusKey
-  if (focusChanged) {
-    state.lastFocusKey = nextFocusKey
-  }
-
-  let scrollSelectedIntoView = false
-  if (state.followFocus && focusChanged) {
-    const previewGraph = buildTopologyGraph(snapshot, {
-      filter: state.filter,
-      activeOnly: state.activeOnly,
-      includeHistory: state.includeHistory
-    })
-    const targetId = resolveFocusSelection(
-      previewGraph,
-      snapshot.focusedWorkspaceId,
-      snapshot.focusedAgentId
-    )
-    if (targetId) {
-      if (state.selectedId !== targetId) {
-        state.autoScrollPinned = true
-      }
-      state.selectedId = targetId
-      expandAncestorsFor(previewGraph, targetId)
-      scrollSelectedIntoView = true
+function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
+  const pane = el('section', 'topo-pane')
+  pane.setAttribute('aria-label', '项目与分身拓扑')
+  if (!graph) {
+    pane.append(state.error
+      ? emptyState('无法读取分身实况', state.error, '重新加载', () => void snapshots.refresh())
+      : emptyState('正在汇总工作区与分身状态…', '首次加载需要读取各工作区的会话信息。'))
+  } else if (!graph.nodes.length) {
+    if (state.filter !== 'all') {
+      pane.append(emptyState('没有匹配的分身', '当前状态下没有可显示的分身。', '清除筛选', () => {
+        state.filter = 'all'
+        render({ reveal: true })
+      }))
+    } else if (state.activeOnly && state.snapshot?.projects.some(project => !project.hidden)) {
+      pane.append(emptyState('暂无活跃工作区', '查看所有项目，或在 Orca 中开始会话。', '显示全部项目', () => {
+        state.activeOnly = false
+        render({ reveal: true })
+      }))
+    } else {
+      pane.append(emptyState('暂无项目', '在 Orca 中打开项目或文件夹后，工作区与分身会自动出现在这里。'))
     }
+  } else {
+    if (graph.activeOnlyFallback) pane.append(el('div', 'notice', '暂无活跃工作区，已显示全部工作区'))
+    const { view, disconnect } = renderGraphView(graph, state.selectedId, now, id => selectNode(id, true))
+    disconnectGraph = disconnect
+    pane.append(view)
   }
-
-  render(scrollSelectedIntoView)
-  ensureSelectedAgentDetail(true)
+  return pane
 }
 
-function render(scrollSelectedIntoView = false): void {
+interface RenderOptions {
+  reveal?: boolean
+  focusKey?: string
+  sync?: boolean
+  follow?: boolean
+}
+
+function render({ reveal, focusKey = activeKey(), sync, follow }: RenderOptions = {}): void {
+  saveScroll()
+  disconnectGraph?.()
+  disconnectGraph = undefined
   const now = Date.now()
-  const prevTopoScroll = rootEl.querySelector<HTMLElement>('.topo-scroll, .tree-list')
-  const savedTopoTop = prevTopoScroll?.scrollTop ?? 0
-  const savedTopoLeft = prevTopoScroll?.scrollLeft ?? 0
-  const prevTimelineScroll = rootEl.querySelector<HTMLElement>('.timeline-scroll')
-  const savedTimelineTop = prevTimelineScroll?.scrollTop ?? 0
-  const hadTimeline = prevTimelineScroll !== null
-  const prevSelectedId = state.selectedId
-
-  rootEl.dataset.layout = state.layout
-  rootEl.dataset.mobileView = state.mobileView
-
   const snapshot = state.snapshot
-  let graph: TopologyGraph | null = null
-  if (snapshot) {
-    graph = buildTopologyGraph(snapshot, {
-      filter: state.filter,
-      activeOnly: state.activeOnly,
-      includeHistory: state.includeHistory
-    })
-    state.selectedId = resolveDefaultSelection(
-      graph,
-      state.selectedId,
-      snapshot.focusedWorkspaceId,
-      snapshot.focusedAgentId
-    )
-  }
+  const graph = snapshot ? buildTopologyGraph(snapshot, state) : null
   currentGraph = graph
-
-  rootEl.replaceChildren()
-  rootEl.append(renderTopBar(snapshot))
+  if (snapshot && graph) {
+    if (follow && !filteredFocus(snapshot, graph)) {
+      const target = resolveFocusSelection(graph, snapshot.focusedWorkspaceId, snapshot.focusedAgentId)
+      if (target) state.selectedId = target
+    }
+    state.selectedId = resolveDefaultSelection(graph, state.selectedId, snapshot.focusedWorkspaceId, snapshot.focusedAgentId)
+  }
+  if (!state.selectedId || split.matches) state.detailOpen = false
+  const agent = selectedAgent()
+  const changed = details.select(agent) || state.selectedId !== lastSelection
+  if (changed) {
+    if (focusKey === lastSelection) focusKey = state.selectedId ?? undefined
+    lastSelection = state.selectedId
+    deferredDetail = false
+    readingAnchors = []
+    headerTop = timelineTop = 0
+    state.autoScrollPinned = Boolean(agent)
+    state.expandedTitle = false
+    state.expandedMessages.clear()
+  }
 
   const body = el('main', 'workspace-body')
-  const topoPane = el('section', 'topo-pane')
-  topoPane.setAttribute('aria-label', '项目与分身拓扑')
-  topoPane.append(renderToolbar(snapshot, graph))
-
-  if (snapshot && snapshot.warnings.length > 0) {
-    topoPane.append(el('div', 'warning-strip', snapshot.warnings.join('；')))
-  }
-
-  if (state.loading && !snapshot) {
-    const loading = el('div', 'empty-state')
-    loading.append(
-      el('div', 'empty-title', '正在汇总工作区与分身状态…'),
-      el('div', 'empty-desc', '首次加载会枚举各工作区中的活跃 Agent 会话。')
-    )
-    topoPane.append(loading)
-  } else if (state.error && !snapshot) {
-    const err = el('div', 'empty-state')
-    err.append(
-      el('div', 'empty-title', '无法读取分身实况'),
-      el('div', 'empty-desc', state.error)
-    )
-    topoPane.append(err)
-  } else if (graph && graph.nodes.length === 0) {
-    const empty = el('div', 'empty-state')
-    empty.append(
-      el('div', 'empty-title', state.filter === 'all' ? '当前没有可展示的工作区或分身' : '该筛选条件下暂无匹配分身'),
-      el(
-        'div',
-        'empty-desc',
-        state.filter === 'all'
-          ? '可切换显示全部工作区或包含近期历史会话。'
-          : '可清除顶部状态筛选以恢复查看全部工作区与分身。'
-      )
-    )
-    if (state.filter !== 'all') {
-      const resetBtn = el('button', 'empty-action-btn', '显示全部状态')
-      resetBtn.type = 'button'
-      resetBtn.addEventListener('click', () => {
-        state.filter = 'all'
-        render()
-      })
-      empty.append(resetBtn)
-    } else if (state.activeOnly) {
-      const showAllBtn = el('button', 'empty-action-btn', '显示全部工作区')
-      showAllBtn.type = 'button'
-      showAllBtn.addEventListener('click', () => {
-        state.activeOnly = false
-        render()
-      })
-      empty.append(showAllBtn)
+  const showDetail = snapshot && graph && state.selectedId && (split.matches || state.detailOpen)
+  if (!state.detailOpen) body.append(renderTopology(graph, now))
+  if (showDetail) body.append(renderDetailPane(snapshot, graph, now))
+  body.classList.toggle('split', Boolean(showDetail && split.matches))
+  rootEl.replaceChildren(renderTopBar(snapshot, graph))
+  if (snapshot) {
+    const warnings = [...snapshot.warnings]
+    if (state.error) warnings.unshift(`更新失败，保留上次内容：${state.error}`)
+    if (warnings.length) {
+      const warning = el('div', 'warning-strip', warnings.join('；'))
+      warning.setAttribute('role', 'status')
+      rootEl.append(warning)
     }
-    topoPane.append(empty)
-  } else if (graph) {
-    topoPane.append(state.viewMode === 'graph' ? renderGraphView(graph, now) : renderTreeView(graph, now))
-  }
-
-  body.append(topoPane)
-  let detailPaneEl: HTMLElement | null = null
-  if (snapshot && graph) {
-    detailPaneEl = renderDetailPane(snapshot, graph, now)
-    body.append(detailPaneEl)
   }
   rootEl.append(body)
-  rootEl.append(renderFooter(snapshot, graph, now))
+  if (split.matches) rootEl.append(renderFooter(snapshot, now))
 
-  const nextTopoScroll = rootEl.querySelector<HTMLElement>('.topo-scroll, .tree-list')
-  if (nextTopoScroll) {
-    nextTopoScroll.scrollTop = savedTopoTop
-    nextTopoScroll.scrollLeft = savedTopoLeft
-  }
-  if (scrollSelectedIntoView && state.selectedId) {
-    const selectedEl = rootEl.querySelector<HTMLElement>(
-      `[data-node-id="${CSS.escape(state.selectedId)}"]`
-    )
-    selectedEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }
-
-  const nextTimelineScroll = detailPaneEl?.querySelector<HTMLElement>('.timeline-scroll') ?? null
-  if (detailPaneEl && nextTimelineScroll) {
-    if (state.autoScrollPinned || prevSelectedId !== state.selectedId) {
-      requestAnimationFrame(() => {
-        nextTimelineScroll.scrollTop = nextTimelineScroll.scrollHeight
-        updateJumpButtonVisibility(detailPaneEl!, nextTimelineScroll)
-      })
-    } else if (hadTimeline) {
-      nextTimelineScroll.scrollTop = savedTimelineTop
-      updateJumpButtonVisibility(detailPaneEl, nextTimelineScroll)
+  const scroll = rootEl.querySelector('.topo-scroll')
+  if (scroll) {
+    scroll.scrollTop = topologyTop
+    if (reveal || changed) {
+      scroll.querySelector('.topo-node.selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     }
   }
-
-  if (prevSelectedId !== state.selectedId) {
-    ensureSelectedAgentDetail(false)
+  restoreDetailScroll()
+  restoreFocus(focusKey)
+  if (showDetail && (changed || sync || (!details.current?.detail && !details.current?.failed))) {
+    void details.refresh(sync)
   }
 }
 
-async function fetchSnapshot(isManual = false): Promise<void> {
-  if (isManual) state.refreshing = true
-  render()
-  try {
-    const snapshot = await orca.plugin.request('topology.snapshot')
-    state.refreshing = false
-    applyIncomingSnapshot(snapshot)
+function applyIncomingSnapshot(snapshot: TopologySnapshot | Error): void {
+  if (snapshot instanceof Error) {
+    state.error = snapshot.message
+    render()
     return
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    state.error = message
-  } finally {
-    state.loading = false
-    state.refreshing = false
-    if (state.error) render()
   }
+  const prev = state.snapshot
+  state.snapshot = snapshot
+  state.error = null
+  const follow = state.followFocus && (snapshot.focusedAgentId !== prev?.focusedAgentId ||
+    snapshot.focusedWorkspaceId !== prev?.focusedWorkspaceId)
+  render({ follow, reveal: follow, sync: true })
 }
 
 function setupKeyboardNavigation(): void {
   window.addEventListener('keydown', (event) => {
-    if (event.metaKey || event.ctrlKey || event.altKey) return
-    if (event.key === 'Escape' && state.layout === 'narrow' && state.mobileView === 'detail') {
-      state.mobileView = 'list'
-      render()
-      return
-    }
-    if (event.key === 'r' || event.key === 'R') {
-      void fetchSnapshot(true)
-      ensureSelectedAgentDetail(true)
-      return
-    }
-    if (event.key === 'f' || event.key === 'F') {
+    if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return
+    const inDetail = event.target instanceof Element && event.target.closest('.detail-pane')
+    if (event.key === 'Escape' && (state.detailOpen || inDetail)) {
+      backToGraph()
+    } else if (event.target instanceof HTMLElement && event.target.matches('.timeline-scroll') &&
+      (event.key === 'Home' || event.key === 'End')) {
+      // Do not let the webview route these keys to the outer panel. Update
+      // pinning immediately so an incoming snapshot cannot undo the jump.
+      event.preventDefault()
+      const scroll = event.target
+      scroll.scrollTop = event.key === 'Home' ? 0 : scroll.scrollHeight
+      state.autoScrollPinned = Boolean(selectedAgent()) && event.key === 'End'
+      updateJumpButtonVisibility(scroll)
+    } else if (event.key.toLowerCase() === 'r') {
+      void snapshots.refresh()
+    } else if (event.key.toLowerCase() === 'f') {
       jumpToFocusedSession()
-      return
-    }
-    if (!currentGraph) return
-    if (
-      event.key === 'ArrowUp' ||
-      event.key === 'ArrowDown' ||
-      event.key === 'ArrowLeft' ||
-      event.key === 'ArrowRight' ||
-      event.key === 'Home' ||
-      event.key === 'End'
-    ) {
-      const nextId = navigateGraphKey(currentGraph, state.selectedId, event.key)
-      if (nextId) {
+    } else if (currentGraph && !state.detailOpen && !inDetail) {
+      const node = event.target instanceof HTMLButtonElement ? event.target.dataset.nodeId : state.selectedId
+      if (event.key === 'Enter' && node) {
         event.preventDefault()
-        selectNode(nextId, false)
-        const targetEl = rootEl.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(nextId)}"]`)
-        targetEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-        targetEl?.focus()
+        selectNode(node, true)
+        if (split.matches) restoreFocus('timeline')
+      } else if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+        event.preventDefault()
+        const next = navigateGraphKey(currentGraph, state.selectedId, event.key)
+        if (next) selectNode(next, false)
       }
     }
   })
 }
 
 function bootstrap(): void {
-  const shellObserver = new ResizeObserver((entries) => {
-    const width = entries[0]?.contentRect.width ?? window.innerWidth
-    updateLayoutFromWidth(width)
+  split.addEventListener('change', () => render({ reveal: true, sync: true }))
+  const observer = new ResizeObserver(() => {
+    const scroll = rootEl.querySelector<HTMLElement>('.timeline-scroll')
+    if (scroll && state.autoScrollPinned) scroll.scrollTop = scroll.scrollHeight
+    if (scroll) updateJumpButtonVisibility(scroll)
   })
-  shellObserver.observe(rootEl)
-
-  orca.plugin.on('topology.updated', ({ snapshot }) => {
-    applyIncomingSnapshot(snapshot)
+  observer.observe(rootEl)
+  orca.plugin.on('topology.updated', ({ snapshot }) => snapshots.push(snapshot))
+  document.addEventListener('selectionchange', () => {
+    if (hasActiveTextSelection()) return
+    if (!snapshots.flush() && deferredDetail) renderDetailOnly()
+    deferredDetail = false
   })
-
   orca.on('theme', () => {
-    render()
+    if (!hasActiveTextSelection()) render()
   })
-
   setupKeyboardNavigation()
   render()
-  void fetchSnapshot(false)
+  void snapshots.refresh()
 
-  // Live-refresh the selected agent's rich feed while active (only updates detail pane).
   setInterval(() => {
-    const selectedAgent = getSelectedAgent(currentGraph)
-    if (selectedAgent && (selectedAgent.state === 'working' || selectedAgent.state === 'attention')) {
-      void fetchSessionDetail(selectedAgent, true)
+    const agent = selectedAgent()
+    if (agent && (agent.state === 'working' || agent.state === 'attention')) {
+      void details.refresh()
     }
   }, 3_500)
-
-  // Gently refresh relative timestamps without disturbing text selection.
   setInterval(() => {
-    if (state.snapshot && !hasActiveTextSelection()) {
-      render()
-    }
+    if (state.snapshot && !hasActiveTextSelection()) refreshTimes(rootEl, Date.now())
   }, 30_000)
 }
 

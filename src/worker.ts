@@ -1,4 +1,4 @@
-import type { Disposable, HostCallError, JsonValue, OrcaWorkerApi, PluginEvents } from 'orca/worker'
+import type { Disposable, HostCallError, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   focusSignature,
   readLocalActiveFocus,
@@ -7,16 +7,14 @@ import {
   watchLocalFocus,
   type LocalFocusInfo
 } from './local-focus.ts'
-import { formatAgentKind, normalizeAgentState, pathBasename } from './model.ts'
+import { AgentDirectory, matchFocus, type ListedAgent, type SessionEntry } from './agents.ts'
+import { normalizeAgentState, pathBasename } from './model.ts'
 import type {
-  AgentRecord,
   ProjectRecord,
-  RawAgentState,
   RawWorkspaceState,
   SnapshotCounts,
   TimelineEvent,
   TopologySnapshot,
-  VisualState,
   WorkspaceRecord
 } from './protocol.ts'
 import './protocol.ts'
@@ -25,23 +23,6 @@ const TIMELINE_STORAGE_KEY = 'timeline.v1'
 const MAX_TIMELINE_EVENTS = 240
 const MAX_WORKSPACES_FOR_AGENT_SCAN = 48
 const AGENT_SCAN_CONCURRENCY = 6
-const MAX_HISTORY_TOTAL = 40
-const MAX_HISTORY_PER_WORKSPACE = 5
-
-interface ObservedLiveAgent {
-  id: string
-  workspaceId: string | null
-  paneKey: string
-  terminalId: string | null
-  sessionId: string | null
-  title: string | null
-  state: VisualState
-  rawState: RawAgentState
-  outcome: string | null
-  stateStartedAt: number
-  receivedAt: number
-}
-
 let activeCleanup: (() => Promise<void>) | null = null
 
 function isHostError(error: unknown): error is HostCallError {
@@ -51,19 +32,6 @@ function isHostError(error: unknown): error is HostCallError {
 function errorCodeOf(error: unknown): string {
   if (isHostError(error) && typeof error.code === 'string') return error.code
   return 'action_failed'
-}
-
-function deriveAgentId(parts: {
-  sessionId?: string | null
-  terminalId?: string | null
-  paneKey?: string | null
-  workspaceId?: string | null
-  fallbackIndex?: number
-}): string {
-  if (parts.sessionId) return `session:${parts.sessionId}`
-  if (parts.terminalId) return `terminal:${parts.terminalId}`
-  if (parts.paneKey) return `pane:${parts.paneKey}`
-  return `ws:${parts.workspaceId ?? 'unknown'}:${parts.fallbackIndex ?? 0}`
 }
 
 function sanitizeStoredTimeline(raw: JsonValue | null): TimelineEvent[] {
@@ -76,8 +44,8 @@ function sanitizeStoredTimeline(raw: JsonValue | null): TimelineEvent[] {
       typeof record.id !== 'string' ||
       typeof record.timestamp !== 'number' ||
       typeof record.agentId !== 'string' ||
-      typeof record.rawState !== 'string' ||
-      typeof record.state !== 'string'
+      (record.rawState !== 'working' && record.rawState !== 'done' &&
+       record.rawState !== 'waiting' && record.rawState !== 'blocked')
     ) {
       continue
     }
@@ -92,9 +60,10 @@ function sanitizeStoredTimeline(raw: JsonValue | null): TimelineEvent[] {
       terminalId: typeof record.terminalId === 'string' ? record.terminalId : null,
       paneKey: typeof record.paneKey === 'string' ? record.paneKey : null,
       sessionId: typeof record.sessionId === 'string' ? record.sessionId : null,
-      state: record.state as VisualState,
-      rawState: record.rawState as RawAgentState,
-      previousState: typeof record.previousState === 'string' ? (record.previousState as VisualState) : null,
+      state: normalizeAgentState(record.rawState),
+      rawState: record.rawState,
+      previousState: record.previousState === 'working' || record.previousState === 'done' ||
+        record.previousState === 'attention' ? record.previousState : null,
       durationMs: typeof record.durationMs === 'number' ? record.durationMs : null,
       outcome: typeof record.outcome === 'string' ? record.outcome : null,
       significant: typeof record.significant === 'boolean' ? record.significant : true
@@ -103,63 +72,64 @@ function sanitizeStoredTimeline(raw: JsonValue | null): TimelineEvent[] {
   return out.slice(-MAX_TIMELINE_EVENTS)
 }
 
-async function mapWithConcurrency<T, R>(
+async function forEachConcurrent<T>(
   items: readonly T[],
   concurrency: number,
-  worker: (item: T) => Promise<R>
-): Promise<R[]> {
-  const results = new Array<R>(items.length)
+  worker: (item: T) => Promise<void>
+): Promise<void> {
   let cursor = 0
   const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     while (cursor < items.length) {
       const index = cursor
       cursor += 1
-      results[index] = await worker(items[index]!)
+      await worker(items[index]!)
     }
   })
   await Promise.all(runners)
-  return results
 }
 
 export default function activate(orca: OrcaWorkerApi) {
   const disposables: Disposable[] = []
-  const observedByPane = new Map<string, ObservedLiveAgent>()
-  const firstSeenByAgentId = new Map<string, number>()
+  const directory = new AgentDirectory()
   const workspaceToProject = new Map<string, string>()
-  const agentTitleCache = new Map<string, { title: string; agentKind: string | null }>()
   let timeline: TimelineEvent[] = []
   let persistTimer: ReturnType<typeof setTimeout> | null = null
   let pushTimer: ReturnType<typeof setTimeout> | null = null
   let focusCheckTimer: ReturnType<typeof setTimeout> | null = null
   let snapshotInFlight: Promise<TopologySnapshot> | null = null
   let timelineDirty = false
-  let eventSeq = 0
+  let storageAvailable = false
+  let pushAfterScan = false
+  let disposed = false
+  let saving = Promise.resolve()
   let lastFocusSig = ''
 
   const storageReady = (async () => {
     if (!orca.host.has('storage.get')) return
     try {
       const saved = await orca.storage.get(TIMELINE_STORAGE_KEY)
-      timeline = sanitizeStoredTimeline(saved)
-      for (const item of timeline) {
-        if (!firstSeenByAgentId.has(item.agentId)) {
-          firstSeenByAgentId.set(item.agentId, item.timestamp)
-        }
-      }
+      // Event handlers are live while storage hydrates. Preserve arrivals.
+      timeline = [...sanitizeStoredTimeline(saved), ...timeline].slice(-MAX_TIMELINE_EVENTS)
+      directory.remember(timeline)
+      storageAvailable = true
     } catch (error) {
       orca.log(`failed to load stored timeline: ${errorCodeOf(error)}`)
     }
   })()
 
-  async function flushTimeline(): Promise<void> {
-    if (!timelineDirty) return
-    timelineDirty = false
-    if (!orca.host.has('storage.set')) return
-    try {
-      await orca.storage.set(TIMELINE_STORAGE_KEY, timeline as unknown as JsonValue)
-    } catch (error) {
-      orca.log(`failed to persist timeline: ${errorCodeOf(error)}`)
-    }
+  function flushTimeline(): Promise<void> {
+    saving = saving.then(async () => {
+      await storageReady
+      if (!storageAvailable || !timelineDirty || !orca.host.has('storage.set')) return
+      timelineDirty = false
+      try {
+        await orca.storage.set(TIMELINE_STORAGE_KEY, timeline.map(event => ({ ...event })))
+      } catch (error) {
+        timelineDirty = true
+        orca.log(`failed to persist timeline: ${errorCodeOf(error)}`)
+      }
+    })
+    return saving
   }
 
   function schedulePersist(): void {
@@ -171,95 +141,14 @@ export default function activate(orca: OrcaWorkerApi) {
     }, 500)
   }
 
-  function rememberFirstSeen(agentId: string, candidate: number | null): number {
-    const existing = firstSeenByAgentId.get(agentId)
-    if (existing !== undefined) return existing
-    const value = candidate !== null && Number.isFinite(candidate) ? candidate : Date.now()
-    firstSeenByAgentId.set(agentId, value)
-    return value
-  }
-
-  function recordStatusChange(payload: PluginEvents['agent.status.changed']): void {
-    const workspaceId = payload.workspaceListId ?? payload.workspaceId ?? null
-    const agentId = deriveAgentId({
-      sessionId: payload.sessionId ?? null,
-      terminalId: payload.terminalId ?? null,
-      paneKey: payload.paneKey,
-      workspaceId
-    })
-    const effectiveRaw = payload.mainAgent?.state ?? payload.state
-    const nextState = normalizeAgentState(effectiveRaw)
-    const outcome = payload.mainAgent?.outcome ?? null
-    const previous = observedByPane.get(payload.paneKey)
-    const receivedAt = Number.isFinite(payload.receivedAt) ? payload.receivedAt : Date.now()
-    const stateStartedAt = payload.mainAgent?.stateStartedAt ?? receivedAt
-
-    const cachedMeta = agentTitleCache.get(agentId)
-    const resolvedTitle =
-      payload.title?.trim() ||
-      cachedMeta?.title ||
-      previous?.title ||
-      formatAgentKind(cachedMeta?.agentKind ?? null) ||
-      'Agent 分身'
-
-    const durationMs =
-      previous && previous.state !== nextState ? Math.max(0, receivedAt - previous.stateStartedAt) : null
-
-    observedByPane.set(payload.paneKey, {
-      id: agentId,
-      workspaceId,
-      paneKey: payload.paneKey,
-      terminalId: payload.terminalId ?? previous?.terminalId ?? null,
-      sessionId: payload.sessionId ?? previous?.sessionId ?? null,
-      title: resolvedTitle,
-      state: nextState,
-      rawState: effectiveRaw,
-      outcome,
-      stateStartedAt: previous && previous.state === nextState ? previous.stateStartedAt : stateStartedAt,
-      receivedAt
-    })
-
-    rememberFirstSeen(agentId, stateStartedAt)
-
-    const lastEvent = timeline[timeline.length - 1]
-    const isDuplicate =
-      lastEvent &&
-      lastEvent.agentId === agentId &&
-      lastEvent.rawState === effectiveRaw &&
-      lastEvent.outcome === outcome &&
-      Math.abs(receivedAt - lastEvent.timestamp) < 2500
-    if (isDuplicate) return
-
-    const significant = !previous || previous.state !== nextState || previous.outcome !== outcome
-    eventSeq += 1
-    timeline.push({
-      id: `evt-${receivedAt}-${eventSeq}`,
-      timestamp: receivedAt,
-      agentId,
-      agentTitle: resolvedTitle,
-      agentKind: cachedMeta?.agentKind ?? null,
-      workspaceId,
-      projectId: workspaceId ? (workspaceToProject.get(workspaceId) ?? null) : null,
-      terminalId: payload.terminalId ?? previous?.terminalId ?? null,
-      paneKey: payload.paneKey,
-      sessionId: payload.sessionId ?? previous?.sessionId ?? null,
-      state: nextState,
-      rawState: effectiveRaw,
-      previousState: previous?.state ?? null,
-      durationMs,
-      outcome,
-      significant
-    })
-    if (timeline.length > MAX_TIMELINE_EVENTS) {
-      timeline = timeline.slice(-MAX_TIMELINE_EVENTS)
-    }
-    schedulePersist()
-  }
-
   async function buildSnapshot(): Promise<TopologySnapshot> {
     if (snapshotInFlight) return snapshotInFlight
     snapshotInFlight = collectSnapshot().finally(() => {
       snapshotInFlight = null
+      if (pushAfterScan) {
+        pushAfterScan = false
+        schedulePush()
+      }
     })
     return snapshotInFlight
   }
@@ -291,6 +180,7 @@ export default function activate(orca: OrcaWorkerApi) {
     if (orca.host.has('project.list')) {
       try {
         const res = await orca.host.call('project.list', {})
+        if (res.truncated) warnings.push('项目过多，仅显示部分项目')
         for (const item of res.projects) {
           const record: ProjectRecord = {
             id: item.id,
@@ -309,7 +199,6 @@ export default function activate(orca: OrcaWorkerApi) {
     }
 
     const workspaces: WorkspaceRecord[] = []
-    const workspaceById = new Map<string, WorkspaceRecord>()
     if (orca.host.has('workspace.list')) {
       let listRes: Awaited<ReturnType<typeof orca.host.call<'workspace.list'>>> | null = null
       try {
@@ -327,11 +216,13 @@ export default function activate(orca: OrcaWorkerApi) {
       }
 
       if (listRes) {
+        if (listRes.truncated || listRes.statusTruncated) warnings.push('工作区或状态信息不完整')
+        workspaceToProject.clear()
         for (const item of listRes.workspaces) {
           const inferredProjectId =
             item.projectId ?? (item.project ? `name:${item.project}` : `orphan:${item.id}`)
           const linkedProject = projectById.get(inferredProjectId)
-          const projectName = linkedProject?.name ?? item.project ?? pathBasename(item.path) ?? item.name
+          const projectName = linkedProject?.name || item.project || pathBasename(item.path) || item.name
           const rawState: RawWorkspaceState = item.status?.state ?? 'inactive'
           const record: WorkspaceRecord = {
             id: item.id,
@@ -341,7 +232,7 @@ export default function activate(orca: OrcaWorkerApi) {
             name: item.name,
             path: item.path,
             branch: item.branch,
-            hostId: item.hostId,
+            hostId: item.hostId ?? linkedProject?.hostId ?? null,
             focused: focusedWorkspaceId !== null && item.id === focusedWorkspaceId,
             rawState,
             unread: item.status?.unread === true,
@@ -349,23 +240,19 @@ export default function activate(orca: OrcaWorkerApi) {
             lastActivityAt: item.status?.lastActivityAt ?? null
           }
           workspaces.push(record)
-          workspaceById.set(record.id, record)
           workspaceToProject.set(record.id, record.projectId)
         }
       }
     }
 
+    let localWorkspaceId: string | null = null
     if (localFocus?.worktreeId) {
       const normalizedLocal = localFocus.worktreeId.replace(/^(id:|worktree:)/, '')
-      const matchedWs = workspaces.find((ws) => {
-        const normWs = ws.id.replace(/^(id:|worktree:)/, '')
-        return (
-          ws.id === localFocus.worktreeId ||
-          normWs === normalizedLocal ||
-          (ws.path.length > 0 && normalizedLocal.endsWith(`::${ws.path}`))
-        )
-      })
+      const exact = workspaces.find(ws => ws.id.replace(/^(id:|worktree:)/, '') === normalizedLocal)
+      const pathMatches = workspaces.filter(ws => ws.path && normalizedLocal.endsWith(`::${ws.path}`))
+      const matchedWs = exact ?? (pathMatches.length === 1 ? pathMatches[0] : undefined)
       if (matchedWs) {
+        localWorkspaceId = matchedWs.id
         focusedWorkspaceId = matchedWs.id
         for (const ws of workspaces) {
           ws.focused = ws.id === matchedWs.id
@@ -375,6 +262,7 @@ export default function activate(orca: OrcaWorkerApi) {
 
     if (workspaces.length === 0 && focusedContext) {
       const fallbackWsId = focusedWorkspaceId ?? 'focused-workspace'
+      focusedWorkspaceId = fallbackWsId
       const fallbackProjectId = `project:${focusedContext.displayName}`
       const record: WorkspaceRecord = {
         id: fallbackWsId,
@@ -392,20 +280,23 @@ export default function activate(orca: OrcaWorkerApi) {
         lastActivityAt: null
       }
       workspaces.push(record)
-      workspaceById.set(record.id, record)
       workspaceToProject.set(record.id, fallbackProjectId)
     }
 
-    type SessionEntry = Awaited<ReturnType<typeof orca.host.call<'agent.listSessions'>>>['sessions'][number]
+    // Both history and the journal are local. Native ids are not unique
+    // across hosts; a remote workspace can reuse a local session identifier.
+    const localWorkspaces = new Set(workspaces
+      .filter(ws => ws.hostId === 'local' || ws.hostId === null)
+      .map(ws => ws.id))
     let sessions: SessionEntry[] = []
-    const sessionById = new Map<string, SessionEntry>()
     const runningSessionWorkspaceIds = new Set<string>()
     if (orca.host.has('agent.listSessions')) {
       try {
         const res = await orca.host.call('agent.listSessions', { limit: 80 })
-        sessions = res.sessions
+        sessions = res.sessions.filter(session =>
+          session.hostId === 'local' && (!session.workspaceId || localWorkspaces.has(session.workspaceId))
+        )
         for (const session of sessions) {
-          sessionById.set(session.sessionId, session)
           if (session.running && session.workspaceId) {
             runningSessionWorkspaceIds.add(session.workspaceId)
           }
@@ -418,297 +309,88 @@ export default function activate(orca: OrcaWorkerApi) {
       }
     }
 
-    type ListedAgent = Awaited<ReturnType<typeof orca.host.call<'agents.list'>>>['agents'][number]
     const listedByWorkspace = new Map<string, ListedAgent[]>()
 
     if (orca.host.has('agents.list')) {
-      const scanTargets = workspaces
+      const observed = directory.observedWorkspaces()
+      const targets = workspaces
         .filter(
           (ws) =>
             ws.focused ||
             ws.rawState !== 'inactive' ||
             ws.terminalCount > 0 ||
             ws.unread ||
+            observed.has(ws.id) ||
             runningSessionWorkspaceIds.has(ws.id)
         )
-        .slice(0, MAX_WORKSPACES_FOR_AGENT_SCAN)
-
-      let supportsWorkspaceParam = true
-      if (scanTargets.length > 0) {
-        await mapWithConcurrency(scanTargets, AGENT_SCAN_CONCURRENCY, async (ws) => {
-          if (!supportsWorkspaceParam) return
+        .sort((a, b) => Number(b.focused) - Number(a.focused))
+      const scanTargets = targets.slice(0, MAX_WORKSPACES_FOR_AGENT_SCAN)
+      if (scanTargets.length < targets.length) {
+        warnings.push(`仅扫描 ${scanTargets.length}/${targets.length} 个活跃工作区，已优先读取当前工作区`)
+      }
+      const supportsWorkspace = orca.api.major > 1 || orca.api.minor >= 10
+      if (supportsWorkspace) {
+        let failed = 0
+        await forEachConcurrent(scanTargets, AGENT_SCAN_CONCURRENCY, async (ws) => {
           try {
             const res = await orca.host.call('agents.list', { workspaceId: ws.id })
             listedByWorkspace.set(ws.id, res.agents)
-          } catch (error) {
-            if (errorCodeOf(error) === 'invalid_params') {
-              supportsWorkspaceParam = false
-            }
+          } catch {
+            failed++
           }
         })
-      }
-
-      if (!supportsWorkspaceParam && focusedWorkspaceId) {
+        if (failed) warnings.push(`${failed} 个工作区的分身读取失败`)
+      } else if (focusedContext?.workspaceId ?? focusedWorkspaceId) {
+        // Before host API 1.10 only the host's current workspace can be read.
+        const id = focusedContext?.workspaceId ?? focusedWorkspaceId!
         try {
           const res = await orca.host.call('agents.list', {})
-          listedByWorkspace.set(focusedWorkspaceId, res.agents)
+          listedByWorkspace.set(id, res.agents)
         } catch (error) {
           warnings.push(`当前工作区分身读取失败（${errorCodeOf(error)}）`)
         }
       }
     }
 
-    const agents: AgentRecord[] = []
-    const matchedSessionIds = new Set<string>()
-    const matchedTerminalIds = new Set<string>()
-    const matchedPaneKeys = new Set<string>()
-    const agentIdSet = new Set<string>()
-
-    const findObservedMatch = (
-      workspaceId: string,
-      sessionId: string | null,
-      terminalId: string | null
-    ): ObservedLiveAgent | undefined => {
-      for (const obs of observedByPane.values()) {
-        if (sessionId && obs.sessionId === sessionId) return obs
-        if (terminalId && obs.terminalId === terminalId) return obs
-        if (!sessionId && !terminalId && obs.workspaceId === workspaceId) return obs
-      }
-      return undefined
+    const agents = directory.merge(workspaces, listedByWorkspace, sessions, generatedAt)
+    const focused = localFocus && localWorkspaceId && localWorkspaces.has(localWorkspaceId)
+      ? matchFocus(agents, localWorkspaceId, localFocus) : null
+    if (focused && localFocus) {
+      focused.isFocusedSession = true
+      focused.orcaSessionId = localFocus.orcaSessionId
     }
 
-    for (const [workspaceId, list] of listedByWorkspace.entries()) {
-      const ws = workspaceById.get(workspaceId)
-      if (!ws) continue
-      list.forEach((item, index) => {
-        const sessionId = item.sessionId ?? null
-        const terminalId = item.terminalId ?? null
-        const session = sessionId ? sessionById.get(sessionId) : undefined
-        const observed = findObservedMatch(workspaceId, sessionId, terminalId)
-        const agentId = deriveAgentId({
-          sessionId,
-          terminalId,
-          paneKey: observed?.paneKey ?? null,
-          workspaceId,
-          fallbackIndex: index
-        })
-        if (agentIdSet.has(agentId)) return
-        agentIdSet.add(agentId)
-        if (sessionId) matchedSessionIds.add(sessionId)
-        if (terminalId) matchedTerminalIds.add(terminalId)
-        if (observed) matchedPaneKeys.add(observed.paneKey)
-
-        const agentKind = item.agent ?? session?.agent ?? null
-        const title =
-          item.title?.trim() ||
-          item.task?.title?.trim() ||
-          session?.title?.trim() ||
-          formatAgentKind(agentKind) ||
-          'Agent 分身'
-
-        const visualState = normalizeAgentState(item.state)
-        const firstSeenAt = rememberFirstSeen(agentId, session?.createdAt ?? item.stateStartedAt)
-        agentTitleCache.set(agentId, { title, agentKind })
-
-        agents.push({
-          id: agentId,
-          workspaceId,
-          projectId: ws.projectId,
-          title,
-          agentKind,
-          modelName: null,
-          effort: null,
-          latestSummary: null,
-          terminalId,
-          paneKey: observed?.paneKey ?? null,
-          sessionId,
-          orcaSessionId: null,
-          branch: session?.branch ?? ws.branch,
-          state: visualState,
-          rawState: item.state,
-          outcome: observed?.outcome ?? null,
-          stateStartedAt: item.stateStartedAt,
-          updatedAt:
-            Math.max(item.stateStartedAt, session?.updatedAt ?? 0, observed?.receivedAt ?? 0) ||
-            item.stateStartedAt,
-          createdAt: session?.createdAt ?? null,
-          taskTitle: item.task?.title ?? null,
-          messageCount: session?.messageCount ?? null,
-          totalTokens: session?.totalTokens ?? null,
-          isLive: true,
-          isHistoryOnly: false,
-          isFocusedSession: false,
-          firstSeenAt
-        })
-      })
-    }
-
-    for (const obs of observedByPane.values()) {
-      if (matchedPaneKeys.has(obs.paneKey)) continue
-      if (obs.sessionId && matchedSessionIds.has(obs.sessionId)) continue
-      if (obs.terminalId && matchedTerminalIds.has(obs.terminalId)) continue
-      if (!obs.workspaceId) continue
-      const ws = workspaceById.get(obs.workspaceId)
-      if (!ws) continue
-      if (agentIdSet.has(obs.id)) continue
-      agentIdSet.add(obs.id)
-      if (obs.sessionId) matchedSessionIds.add(obs.sessionId)
-      if (obs.terminalId) matchedTerminalIds.add(obs.terminalId)
-
-      const session = obs.sessionId ? sessionById.get(obs.sessionId) : undefined
-      const agentKind = session?.agent ?? null
-      const title = obs.title ?? session?.title ?? formatAgentKind(agentKind) ?? 'Agent 分身'
-      const firstSeenAt = rememberFirstSeen(obs.id, session?.createdAt ?? obs.stateStartedAt)
-
-      agents.push({
-        id: obs.id,
-        workspaceId: ws.id,
-        projectId: ws.projectId,
-        title,
-        agentKind,
-        modelName: null,
-        effort: null,
-        latestSummary: null,
-        terminalId: obs.terminalId,
-        paneKey: obs.paneKey,
-        sessionId: obs.sessionId,
-        orcaSessionId: null,
-        branch: session?.branch ?? ws.branch,
-        state: obs.state,
-        rawState: obs.rawState,
-        outcome: obs.outcome,
-        stateStartedAt: obs.stateStartedAt,
-        updatedAt: Math.max(obs.receivedAt, session?.updatedAt ?? 0),
-        createdAt: session?.createdAt ?? null,
-        taskTitle: null,
-        messageCount: session?.messageCount ?? null,
-        totalTokens: session?.totalTokens ?? null,
-        isLive: true,
-        isHistoryOnly: false,
-        isFocusedSession: false,
-        firstSeenAt
-      })
-    }
-
-    const historyCountByWs = new Map<string, number>()
-    let totalHistory = 0
-    for (const session of sessions) {
-      if (matchedSessionIds.has(session.sessionId)) continue
-      if (!session.workspaceId) continue
-      const ws = workspaceById.get(session.workspaceId)
-      if (!ws) continue
-      const agentId = deriveAgentId({ sessionId: session.sessionId, workspaceId: ws.id })
-      if (agentIdSet.has(agentId)) continue
-
-      if (!session.running) {
-        const wsHistCount = historyCountByWs.get(ws.id) ?? 0
-        if (wsHistCount >= MAX_HISTORY_PER_WORKSPACE || totalHistory >= MAX_HISTORY_TOTAL) continue
-        historyCountByWs.set(ws.id, wsHistCount + 1)
-        totalHistory += 1
-      }
-
-      agentIdSet.add(agentId)
-      const isLive = session.running === true
-      const state: VisualState = isLive
-        ? ws.rawState === 'working'
-          ? 'working'
-          : ws.rawState === 'permission'
-            ? 'attention'
-            : 'done'
-        : 'history'
-      const firstSeenAt = rememberFirstSeen(agentId, session.createdAt ?? session.updatedAt)
-
-      agents.push({
-        id: agentId,
-        workspaceId: ws.id,
-        projectId: ws.projectId,
-        title: session.title.trim() || formatAgentKind(session.agent) || '会话',
-        agentKind: session.agent,
-        modelName: null,
-        effort: null,
-        latestSummary: null,
-        terminalId: null,
-        paneKey: null,
-        sessionId: session.sessionId,
-        orcaSessionId: null,
-        branch: session.branch ?? ws.branch,
-        state,
-        rawState: null,
-        outcome: null,
-        stateStartedAt: isLive ? session.updatedAt : null,
-        updatedAt: session.updatedAt,
-        createdAt: session.createdAt,
-        taskTitle: null,
-        messageCount: session.messageCount,
-        totalTokens: session.totalTokens,
-        isLive,
-        isHistoryOnly: !isLive,
-        isFocusedSession: false,
-        firstSeenAt
-      })
-    }
-
-    // Identify the exact active session in the focused workspace (when local focus metadata is available)
-    let focusedAgentId: string | null = null
-    if (localFocus) {
-      const focusedWsAgents = focusedWorkspaceId
-        ? agents.filter((agent) => agent.workspaceId === focusedWorkspaceId)
-        : agents
-      const matchByNative =
-        localFocus.nativeSessionId
-          ? agents.find((agent) => agent.sessionId === localFocus.nativeSessionId)
-          : undefined
-      const matchByPane =
-        localFocus.activeTabId
-          ? focusedWsAgents.find(
-              (agent) => agent.paneKey !== null && agent.paneKey.startsWith(`${localFocus.activeTabId}:`)
-            )
-          : undefined
-      const matchByTerminal =
-        localFocus.terminalId
-          ? focusedWsAgents.find((agent) => agent.terminalId === localFocus.terminalId)
-          : undefined
-      const matchByLabel =
-        localFocus.tabLabel
-          ? focusedWsAgents.find((agent) => agent.title === localFocus.tabLabel)
-          : undefined
-      const focusedMatch = matchByNative ?? matchByPane ?? matchByTerminal ?? matchByLabel
-      if (focusedMatch) {
-        focusedMatch.isFocusedSession = true
-        if (localFocus.orcaSessionId) {
-          focusedMatch.orcaSessionId = localFocus.orcaSessionId
-        }
-        focusedAgentId = focusedMatch.id
-      }
-    }
-
-    // Enrich agents with real model/effort/latest prompt from local Orca session records when present
-    const sessionLookupIds = agents.flatMap((agent) => {
-      const ids: string[] = []
-      if (agent.sessionId) ids.push(agent.sessionId)
-      if (agent.orcaSessionId) ids.push(agent.orcaSessionId)
-      return ids
-    })
-    const metaMap = await readSessionMetaMap(sessionLookupIds)
+    // Keep the scoped graph id and status, but expose no local lookup key.
+    // This also prevents the detail handler from accepting a forged alias.
     for (const agent of agents) {
-      const meta =
-        (agent.orcaSessionId ? metaMap.get(agent.orcaSessionId) : undefined) ??
-        (agent.sessionId ? metaMap.get(agent.sessionId) : undefined)
-      if (!meta) continue
-      agent.orcaSessionId = meta.orcaSessionId
-      agent.modelName = meta.modelName
-      agent.effort = meta.effort
-      if (!agent.latestSummary && meta.lastPrompt && meta.lastPrompt !== agent.title) {
-        agent.latestSummary = meta.lastPrompt
+      if (!localWorkspaces.has(agent.workspaceId)) agent.sessionId = null
+    }
+    const ids = agents.map(agent => agent.orcaSessionId ?? agent.sessionId).filter((id): id is string => !!id)
+    try {
+      const metadata = await readSessionMetaMap(ids)
+      for (const agent of agents) {
+        const key = agent.orcaSessionId ?? agent.sessionId
+        const meta = key ? metadata.get(key) : null
+        if (!meta || (agent.orcaSessionId && agent.orcaSessionId !== meta.orcaSessionId)) continue
+        agent.orcaSessionId = meta.orcaSessionId
+        agent.modelName = meta.modelName
+        agent.effort = meta.effort
+        if (meta.lastPrompt !== agent.title) agent.latestSummary = meta.lastPrompt
       }
+    } catch {
+      // A temporary metadata failure must not change the selected journal
+      // identity and cause the panel to discard its cached messages.
+      for (const agent of agents) {
+        const previous = directory.get(agent.id)
+        if (!agent.sessionId || previous?.sessionId !== agent.sessionId || agent.orcaSessionId) continue
+        agent.orcaSessionId = previous.orcaSessionId
+        agent.modelName = previous.modelName
+        agent.effort = previous.effort
+      }
+      warnings.push('暂时无法读取本地会话信息')
     }
 
-    for (const event of timeline) {
-      if (!event.projectId && event.workspaceId) {
-        event.projectId = workspaceToProject.get(event.workspaceId) ?? null
-      }
-    }
-
+    directory.commit(agents)
     const counts: SnapshotCounts = {
       working: 0,
       attention: 0,
@@ -732,28 +414,44 @@ export default function activate(orca: OrcaWorkerApi) {
     return {
       generatedAt,
       focusedWorkspaceId,
-      focusedAgentId,
+      focusedAgentId: focused?.id ?? null,
       projects,
       workspaces,
       agents,
-      timeline: [...timeline],
+      timeline: timeline.map(event => ({
+        ...event,
+        projectId: event.projectId ?? (event.workspaceId ? workspaceToProject.get(event.workspaceId) ?? null : null)
+      })),
       counts,
       warnings
     }
   }
 
   function schedulePush(): void {
-    if (pushTimer) return
+    if (disposed || pushTimer) return
+    if (snapshotInFlight) {
+      pushAfterScan = true
+      return
+    }
     pushTimer = setTimeout(() => {
       pushTimer = null
-      void buildSnapshot()
-        .then((snapshot) => {
-          orca.panels.post('topology.updated', { snapshot })
-        })
-        .catch((error) => {
-          orca.log(`snapshot push failed: ${errorCodeOf(error)}`)
-        })
+      void publish()
     }, 180)
+  }
+
+  async function publish(): Promise<void> {
+    try {
+      // Do not silently reuse a scan that began before the event. Events
+      // arriving while it runs are coalesced into one trailing scan.
+      if (snapshotInFlight) {
+        pushAfterScan = true
+        return
+      }
+      const snapshot = await buildSnapshot()
+      if (!disposed) orca.panels.post('topology.updated', { snapshot })
+    } catch (error) {
+      orca.log(`snapshot push failed: ${errorCodeOf(error)}`)
+    }
   }
 
   disposables.push(
@@ -764,13 +462,22 @@ export default function activate(orca: OrcaWorkerApi) {
 
   disposables.push(
     orca.panels.handle('session.detail', async (input) => {
-      return readSessionDetail(input.agentId, input.sessionId, input.orcaSessionId)
+      const agent = directory.get(input.agentId)
+      if (!agent || agent.sessionId !== input.sessionId || agent.orcaSessionId !== input.orcaSessionId) {
+        throw new Error('会话已变更，请刷新拓扑')
+      }
+      return readSessionDetail({ agentId: agent.id, sessionId: agent.sessionId, orcaSessionId: agent.orcaSessionId })
     })
   )
 
   disposables.push(
     orca.events.on('agent.status.changed', (payload) => {
-      recordStatusChange(payload)
+      const event = directory.observe(payload, workspaceToProject)
+      if (event) {
+        timeline.push(event)
+        if (timeline.length > MAX_TIMELINE_EVENTS) timeline.shift()
+        schedulePersist()
+      }
       schedulePush()
     })
   )
@@ -782,7 +489,10 @@ export default function activate(orca: OrcaWorkerApi) {
   )
 
   disposables.push(
-    orca.events.on('workspace.removed', () => {
+    orca.events.on('workspace.removed', (payload) => {
+      const id = payload.workspaceListId ?? payload.workspaceId
+      directory.removeWorkspace(id)
+      workspaceToProject.delete(id)
       schedulePush()
     })
   )
@@ -795,7 +505,7 @@ export default function activate(orca: OrcaWorkerApi) {
 
   disposables.push(
     watchLocalFocus(() => {
-      if (focusCheckTimer) return
+      if (disposed || focusCheckTimer) return
       focusCheckTimer = setTimeout(() => {
         focusCheckTimer = null
         void readLocalActiveFocus().then((nextFocus) => {
@@ -810,6 +520,7 @@ export default function activate(orca: OrcaWorkerApi) {
   )
 
   activeCleanup = async () => {
+    disposed = true
     if (pushTimer) {
       clearTimeout(pushTimer)
       pushTimer = null

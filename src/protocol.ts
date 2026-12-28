@@ -100,28 +100,12 @@ export interface TopologySnapshot {
   warnings: string[]
 }
 
-export type SessionItemKind =
-  | 'user'
-  | 'assistant'
-  | 'tool'
-  | 'diff'
-  | 'question'
-  | 'approval'
-  | 'status'
-
-export type StepExecutionStatus = 'running' | 'completed' | 'failed' | 'pending'
-
 export interface SessionTimelineItem {
   id: string
   timestamp: number
-  kind: SessionItemKind
-  title: string
-  text: string | null
-  toolName: string | null
-  status: StepExecutionStatus | null
-  durationMs: number | null
-  exitCode: number | null
-  filePath: string | null
+  kind: 'user' | 'assistant'
+  text: string
+  truncated: boolean
 }
 
 export interface SessionDetailRequest {
@@ -137,7 +121,6 @@ export interface SessionDetailResponse {
   source: 'journal' | 'status-only'
   modelName: string | null
   effort: string | null
-  lastPrompt: string | null
   items: SessionTimelineItem[]
 }
 
@@ -145,7 +128,7 @@ declare module 'orca' {
   interface PluginRequests {
     /** Fetches the latest read-only project/workspace/agent topology and observed timeline. */
     'topology.snapshot': { output: TopologySnapshot }
-    /** Fetches rich read-only timeline (messages, tool calls, diffs) for one selected agent session. */
+    /** Fetches visible user and assistant messages for one agent in the current snapshot. */
     'session.detail': { input: SessionDetailRequest; output: SessionDetailResponse }
   }
   interface PluginPanelEvents {

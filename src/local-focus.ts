@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs'
 import { homedir, platform } from 'node:os'
 import { join } from 'node:path'
-import type { SessionDetailResponse, SessionTimelineItem } from './protocol.ts'
+import type { DatabaseSync } from 'node:sqlite'
+import type { SessionDetailRequest, SessionDetailResponse, SessionTimelineItem } from './protocol.ts'
 
 export interface LocalFocusInfo {
   worktreeId: string | null
@@ -20,28 +21,22 @@ export interface SessionRecordMeta {
   lastPrompt: string | null
 }
 
-interface SqliteModule {
-  DatabaseSync: new (
-    location: string,
-    options?: { readOnly?: boolean; timeout?: number }
-  ) => {
-    prepare(sql: string): {
-      get(...params: unknown[]): Record<string, unknown> | undefined
-      all(...params: unknown[]): Record<string, unknown>[]
-    }
-    close(): void
-  }
-}
+type Sqlite = typeof import('node:sqlite')
+let sqliteLoader: Promise<Sqlite | null> | undefined
 
-let sqliteLoader: Promise<SqliteModule | null> | null = null
-
-function loadSqlite(): Promise<SqliteModule | null> {
-  if (!sqliteLoader) {
-    sqliteLoader = import('node:sqlite')
-      .then((mod) => mod as unknown as SqliteModule)
-      .catch(() => null)
+// The optional native driver may be unavailable on older Orca hosts.
+// Missing data is not an error; a failed query is, and callers decide how to surface it.
+async function readDatabase<T>(file: string, read: (db: DatabaseSync) => T): Promise<T | null> {
+  if (!existsSync(file)) return null
+  sqliteLoader ??= import('node:sqlite').catch(() => null)
+  const sqlite = await sqliteLoader
+  if (!sqlite) return null
+  const db = new sqlite.DatabaseSync(file, { readOnly: true, timeout: 150 })
+  try {
+    return read(db)
+  } finally {
+    db.close()
   }
-  return sqliteLoader
 }
 
 function resolveOrcaDataDir(): string | null {
@@ -65,8 +60,9 @@ function resolveActiveProfileDir(dataDir: string): string {
     const indexPath = join(dataDir, 'orca-profile-index.json')
     if (existsSync(indexPath)) {
       const parsed = JSON.parse(readFileSync(indexPath, 'utf8')) as { activeProfileId?: unknown }
-      if (typeof parsed.activeProfileId === 'string' && parsed.activeProfileId.length > 0) {
-        profileId = parsed.activeProfileId
+      const id = parsed.activeProfileId
+      if (typeof id === 'string' && id !== '.' && id !== '..' && /^[^/\\]+$/.test(id)) {
+        profileId = id
       }
     }
   } catch {
@@ -86,124 +82,76 @@ function parseJson<T>(raw: unknown): T | null {
 
 export function focusSignature(info: LocalFocusInfo | null): string {
   if (!info) return ''
-  return [
-    info.worktreeId ?? '',
-    info.activeTabId ?? '',
-    info.orcaSessionId ?? '',
-    info.nativeSessionId ?? '',
-    info.terminalId ?? ''
-  ].join('|')
+  return JSON.stringify(info)
 }
 
 export async function readLocalActiveFocus(): Promise<LocalFocusInfo | null> {
   const dataDir = resolveOrcaDataDir()
   if (!dataDir) return null
-  const profileDir = resolveActiveProfileDir(dataDir)
-  const profileDbPath = join(profileDir, 'profile-state.db')
-  if (!existsSync(profileDbPath)) return null
+  const profileDbPath = join(resolveActiveProfileDir(dataDir), 'profile-state.db')
+  const focus = await readDatabase(profileDbPath, readProfileFocus).catch(() => null)
+  if (focus?.orcaSessionId) {
+    const sessionId = focus.orcaSessionId
+    focus.nativeSessionId = await readDatabase(join(dataDir, 'agent-session-domain.db'), db => {
+      const row = db.prepare('SELECT adopted_native_id FROM agent_session_records WHERE session_id = ?').get(sessionId)
+      return typeof row?.adopted_native_id === 'string' ? row.adopted_native_id || null : null
+    }).catch(() => null)
+  }
+  return focus
+}
 
-  const sqlite = await loadSqlite()
-  if (!sqlite) return null
-
-  let worktreeId: string | null = null
-  let activeTabId: string | null = null
+function readProfileFocus(db: DatabaseSync): LocalFocusInfo | null {
   let orcaSessionId: string | null = null
   let terminalId: string | null = null
   let tabLabel: string | null = null
+  const partStmt = db.prepare(
+    "SELECT payload FROM profile_state_document_parts WHERE domain = 'workspaceSession' AND part_key = ?"
+  )
 
-  let profileDb: InstanceType<SqliteModule['DatabaseSync']> | null = null
-  try {
-    profileDb = new sqlite.DatabaseSync(profileDbPath, { readOnly: true, timeout: 150 })
-    const partStmt = profileDb.prepare(
-      "SELECT payload FROM profile_state_document_parts WHERE domain = 'workspaceSession' AND part_key = ?"
-    )
+  const activeWsRow = partStmt.get('["activeWorktreeId"]')
+  const worktreeId = parseJson<string>(activeWsRow?.payload)
+  if (typeof worktreeId !== 'string' || !worktreeId) return null
 
-    const activeWsRow = partStmt.get('["activeWorktreeId"]')
-    worktreeId = parseJson<string>(activeWsRow?.payload)
-    if (!worktreeId) return null
+  const groupIdRow = partStmt.get(JSON.stringify(['activeGroupIdByWorktree', worktreeId]))
+  const activeGroupId = parseJson<string>(groupIdRow?.payload)
 
-    const groupIdRow = partStmt.get(JSON.stringify(['activeGroupIdByWorktree', worktreeId]))
-    const activeGroupId = parseJson<string>(groupIdRow?.payload)
+  const groupsRow = partStmt.get(JSON.stringify(['tabGroups', worktreeId]))
+  const groups = parseJson<Array<{ id?: string; activeTabId?: string | null }>>(groupsRow?.payload) ?? []
+  const activeGroup =
+    (activeGroupId ? groups.find((group) => group.id === activeGroupId) : undefined) ?? groups[0]
+  let activeTabId = typeof activeGroup?.activeTabId === 'string' ? activeGroup.activeTabId : null
 
-    const groupsRow = partStmt.get(JSON.stringify(['tabGroups', worktreeId]))
-    const groups = parseJson<Array<{ id?: string; activeTabId?: string | null }>>(groupsRow?.payload) ?? []
-    const activeGroup =
-      (activeGroupId ? groups.find((group) => group.id === activeGroupId) : undefined) ?? groups[0]
-    activeTabId = typeof activeGroup?.activeTabId === 'string' ? activeGroup.activeTabId : null
-
-    if (!activeTabId) {
-      const fallbackTabRow = partStmt.get(JSON.stringify(['activeTabIdByWorktree', worktreeId]))
-      activeTabId = parseJson<string>(fallbackTabRow?.payload)
-    }
-
-    if (activeTabId) {
-      const tabsRow = partStmt.get(JSON.stringify(['unifiedTabs', worktreeId]))
-      const tabs =
-        parseJson<
-          Array<{
-            id?: string
-            entityId?: string
-            contentType?: string
-            label?: string | null
-            customLabel?: string | null
-          }>
-        >(tabsRow?.payload) ?? []
-      const tab = tabs.find((item) => item.id === activeTabId)
-      tabLabel = (tab?.customLabel ?? tab?.label ?? null) || null
-
-      if (tab?.contentType === 'agent-session' || activeTabId.startsWith('structured-agent-session-')) {
-        orcaSessionId =
-          (typeof tab?.entityId === 'string' && tab.entityId) ||
-          (activeTabId.startsWith('structured-agent-session-')
-            ? activeTabId.slice('structured-agent-session-'.length)
-            : null)
-      } else if (tab?.contentType === 'terminal') {
-        terminalId = (typeof tab.entityId === 'string' && tab.entityId) || activeTabId
-      }
-    }
-  } catch {
-    return null
-  } finally {
-    try {
-      profileDb?.close()
-    } catch {
-      // Ignore close error.
-    }
+  if (!activeTabId) {
+    const fallbackTabRow = partStmt.get(JSON.stringify(['activeTabIdByWorktree', worktreeId]))
+    activeTabId = parseJson<string>(fallbackTabRow?.payload)
   }
 
-  let nativeSessionId: string | null = null
-  if (orcaSessionId) {
-    const sessionDbPath = join(dataDir, 'agent-session-domain.db')
-    if (existsSync(sessionDbPath)) {
-      let sessionDb: InstanceType<SqliteModule['DatabaseSync']> | null = null
-      try {
-        sessionDb = new sqlite.DatabaseSync(sessionDbPath, { readOnly: true, timeout: 150 })
-        const row = sessionDb
-          .prepare('SELECT adopted_native_id FROM agent_session_records WHERE session_id = ?')
-          .get(orcaSessionId)
-        if (typeof row?.adopted_native_id === 'string' && row.adopted_native_id.length > 0) {
-          nativeSessionId = row.adopted_native_id
-        }
-      } catch {
-        // Non-fatal: tabLabel / orcaSessionId can still match.
-      } finally {
-        try {
-          sessionDb?.close()
-        } catch {
-          // Ignore close error.
-        }
-      }
+  if (activeTabId) {
+    const tabsRow = partStmt.get(JSON.stringify(['unifiedTabs', worktreeId]))
+    const tabs =
+      parseJson<
+        Array<{
+          id?: string
+          entityId?: string
+          contentType?: string
+          label?: string | null
+          customLabel?: string | null
+        }>
+      >(tabsRow?.payload) ?? []
+    const tab = tabs.find((item) => item.id === activeTabId)
+    tabLabel = (tab?.customLabel ?? tab?.label ?? null) || null
+
+    if (tab?.contentType === 'agent-session' || activeTabId.startsWith('structured-agent-session-')) {
+      orcaSessionId =
+        (typeof tab?.entityId === 'string' && tab.entityId) ||
+        (activeTabId.startsWith('structured-agent-session-')
+          ? activeTabId.slice('structured-agent-session-'.length)
+          : null)
+    } else if (tab?.contentType === 'terminal') {
+      terminalId = (typeof tab.entityId === 'string' && tab.entityId) || activeTabId
     }
   }
-
-  return {
-    worktreeId,
-    activeTabId,
-    orcaSessionId,
-    nativeSessionId,
-    terminalId,
-    tabLabel
-  }
+  return { worktreeId, activeTabId, orcaSessionId, nativeSessionId: null, terminalId, tabLabel }
 }
 
 export function watchLocalFocus(onChange: () => void): { dispose(): void } {
@@ -233,10 +181,16 @@ export function watchLocalFocus(onChange: () => void): { dispose(): void } {
     }
   }
 }
+
+function prefix(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text
+  return text.slice(0, maxLen).replace(/[\uD800-\uDBFF]$/, '')
+}
+
 function truncateText(text: string, maxLen: number): string {
   const normalized = text.replace(/\s+/g, ' ').trim()
   if (normalized.length <= maxLen) return normalized
-  return `${normalized.slice(0, maxLen - 1)}…`
+  return `${prefix(normalized, maxLen - 1)}…`
 }
 
 function stripInternalMarkup(text: string): string {
@@ -298,165 +252,84 @@ function parseSessionRecordMeta(
   return { orcaSessionId: sessionId, nativeSessionId: nativeId, modelName, effort, lastPrompt }
 }
 
-export async function readSessionMetaMap(
-  lookupIds: readonly string[]
-): Promise<Map<string, SessionRecordMeta>> {
+// A host may expose a native id, while the journal uses Orca ids. Both
+// metadata and detail must resolve aliases identically, including after resume.
+export function sessionMetadata(db: DatabaseSync, ids: readonly string[]): Map<string, SessionRecordMeta> {
   const result = new Map<string, SessionRecordMeta>()
-  if (lookupIds.length === 0) return result
-  const dataDir = resolveOrcaDataDir()
-  if (!dataDir) return result
-  const sessionDbPath = join(dataDir, 'agent-session-domain.db')
-  if (!existsSync(sessionDbPath)) return result
-
-  const sqlite = await loadSqlite()
-  if (!sqlite) return result
-
-  const unique = [...new Set(lookupIds.filter((id) => id.length > 0))].slice(0, 80)
-  if (unique.length === 0) return result
-
-  let db: InstanceType<SqliteModule['DatabaseSync']> | null = null
-  try {
-    db = new sqlite.DatabaseSync(sessionDbPath, { readOnly: true, timeout: 150 })
-    const placeholders = unique.map(() => '?').join(',')
-    const rows = db
-      .prepare(
-        `SELECT session_id, adopted_native_id, record_json FROM agent_session_records WHERE adopted_native_id IN (${placeholders}) OR session_id IN (${placeholders})`
-      )
-      .all(...unique, ...unique)
-
+  const unique = [...new Set(ids.filter(Boolean))]
+  for (let offset = 0; offset < unique.length; offset += 80) {
+    const batch = unique.slice(offset, offset + 80)
+    const requested = new Set(batch)
+    const placeholders = batch.map(() => '?').join(',')
+    const rows = db.prepare(
+      `SELECT session_id, adopted_native_id, record_json FROM agent_session_records
+       WHERE adopted_native_id IN (${placeholders}) OR session_id IN (${placeholders})
+       ORDER BY CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.updatedAt') END DESC,
+                session_id ASC`
+    ).all(...batch, ...batch)
     for (const row of rows) {
       if (typeof row.session_id !== 'string' || typeof row.record_json !== 'string') continue
       const nativeId = typeof row.adopted_native_id === 'string' ? row.adopted_native_id : null
       const meta = parseSessionRecordMeta(row.session_id, nativeId, row.record_json)
-      result.set(row.session_id, meta)
-      if (nativeId) result.set(nativeId, meta)
-    }
-  } catch {
-    return result
-  } finally {
-    try {
-      db?.close()
-    } catch {
-      // Ignore close error.
+      // Exact ids always win. For a native alias keep the newest record.
+      if (requested.has(row.session_id)) result.set(row.session_id, meta)
+      if (nativeId && requested.has(nativeId) && !result.has(nativeId)) result.set(nativeId, meta)
     }
   }
   return result
 }
 
-export async function readSessionDetail(
-  agentId: string,
-  sessionId: string | null,
-  orcaSessionId: string | null,
-  limit = 60
-): Promise<SessionDetailResponse> {
-  const empty: SessionDetailResponse = {
-    agentId,
-    sessionId,
-    orcaSessionId,
-    source: 'status-only',
-    modelName: null,
-    effort: null,
-    lastPrompt: null,
-    items: []
+export async function readSessionMetaMap(ids: readonly string[]): Promise<Map<string, SessionRecordMeta>> {
+  const dir = resolveOrcaDataDir()
+  if (!dir || !ids.length) return new Map()
+  const records = await readDatabase(join(dir, 'agent-session-domain.db'), db => sessionMetadata(db, ids))
+  return records ?? new Map()
+}
+
+export function readJournal(db: DatabaseSync, request: SessionDetailRequest): SessionDetailResponse | null {
+  const { agentId, sessionId, orcaSessionId } = request
+  const key = orcaSessionId ?? sessionId
+  if (!key) return null
+  const meta = sessionMetadata(db, [key]).get(key)
+  if (!meta || (orcaSessionId && orcaSessionId !== meta.orcaSessionId)) return null
+  if (sessionId && sessionId !== meta.orcaSessionId && sessionId !== meta.nativeSessionId) return null
+
+  const rows = db.prepare(
+    `SELECT item_id, message_role, payload_json, ordinal
+     FROM journal_items
+     WHERE session_id = ? AND hidden = 0 AND kind = 'message'
+       AND message_role IN ('user', 'assistant')
+     ORDER BY ordinal DESC LIMIT 60`
+  ).all(meta.orcaSessionId)
+  const items: SessionTimelineItem[] = []
+  for (const row of rows.reverse()) {
+    const payload = parseJson<{ observedAt?: number; body?: { blocks?: unknown } }>(row.payload_json)
+    const text = extractMessageText(payload?.body?.blocks)
+    if (!text) continue
+    items.push({
+      id: typeof row.item_id === 'string' ? row.item_id : `j-${row.ordinal}`,
+      timestamp: typeof payload?.observedAt === 'number' ? payload.observedAt : 0,
+      kind: row.message_role === 'user' ? 'user' : 'assistant',
+      text: prefix(text, 2400),
+      truncated: text.length > 2400
+    })
   }
-  if (!sessionId && !orcaSessionId) return empty
+  return {
+    agentId, sessionId: meta.nativeSessionId ?? sessionId, orcaSessionId: meta.orcaSessionId,
+    source: 'journal', modelName: meta.modelName, effort: meta.effort, items
+  }
+}
 
-  const dataDir = resolveOrcaDataDir()
-  if (!dataDir) return empty
-  const sessionDbPath = join(dataDir, 'agent-session-domain.db')
-  if (!existsSync(sessionDbPath)) return empty
-
-  const sqlite = await loadSqlite()
-  if (!sqlite) return empty
-
-  let db: InstanceType<SqliteModule['DatabaseSync']> | null = null
-  try {
-    db = new sqlite.DatabaseSync(sessionDbPath, { readOnly: true, timeout: 150 })
-    const recordRow = orcaSessionId
-      ? db
-          .prepare('SELECT session_id, adopted_native_id, record_json FROM agent_session_records WHERE session_id = ?')
-          .get(orcaSessionId)
-      : db
-          .prepare(
-            'SELECT session_id, adopted_native_id, record_json FROM agent_session_records WHERE adopted_native_id = ? OR session_id = ? ORDER BY json_extract(record_json, "$.updatedAt") DESC LIMIT 1'
-          )
-          .get(sessionId, sessionId)
-
-    if (!recordRow || typeof recordRow.session_id !== 'string' || typeof recordRow.record_json !== 'string') {
-      return empty
-    }
-
-    const resolvedOrcaId = recordRow.session_id
-    const resolvedNativeId =
-      typeof recordRow.adopted_native_id === 'string' ? recordRow.adopted_native_id : sessionId
-    const meta = parseSessionRecordMeta(resolvedOrcaId, resolvedNativeId, recordRow.record_json)
-
-    const rows = db
-      .prepare(
-        `SELECT item_id, message_role, payload_json
-         FROM journal_items
-         WHERE session_id = ?
-           AND hidden = 0
-           AND kind = 'message'
-           AND message_role IN ('user', 'assistant')
-         ORDER BY ordinal DESC
-         LIMIT ?`
-      )
-      .all(resolvedOrcaId, limit)
-
-    const items: SessionTimelineItem[] = []
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
-      const row = rows[i]!
-      if (typeof row.payload_json !== 'string') continue
-      const role = row.message_role === 'user' ? 'user' : 'assistant'
-      let payload: {
-        itemId?: string
-        observedAt?: number
-        body?: Record<string, unknown>
-      }
-      try {
-        payload = JSON.parse(row.payload_json) as typeof payload
-      } catch {
-        continue
-      }
-      const body = payload.body
-      if (!body || typeof body !== 'object') continue
-      const text = extractMessageText(body.blocks)
-      if (!text) continue
-      const timestamp = typeof payload.observedAt === 'number' ? payload.observedAt : Date.now()
-      const id = typeof row.item_id === 'string' ? row.item_id : `j-${i}`
-      const clipped = text.length > 2400 ? `${text.slice(0, 2400)}…` : text
-      items.push({
-        id,
-        timestamp,
-        kind: role,
-        title: role === 'user' ? '你' : '模型回复',
-        text: clipped,
-        toolName: null,
-        status: null,
-        durationMs: null,
-        exitCode: null,
-        filePath: null
-      })
-    }
-
-    return {
-      agentId,
-      sessionId: resolvedNativeId,
-      orcaSessionId: resolvedOrcaId,
-      source: 'journal',
-      modelName: meta.modelName,
-      effort: meta.effort,
-      lastPrompt: meta.lastPrompt,
-      items
-    }
-  } catch {
-    return empty
-  } finally {
+export async function readSessionDetail(request: SessionDetailRequest): Promise<SessionDetailResponse> {
+  const dir = resolveOrcaDataDir()
+  if (dir && (request.sessionId || request.orcaSessionId)) {
     try {
-      db?.close()
+      const journal = await readDatabase(join(dir, 'agent-session-domain.db'), db => readJournal(db, request))
+      if (journal) return journal
     } catch {
-      // Ignore close error.
+      // Do not leak paths or SQL via the panel bridge. Keep the last valid feed on failure.
+      throw new Error('会话日志读取失败')
     }
   }
+  return { ...request, source: 'status-only', modelName: null, effort: null, items: [] }
 }

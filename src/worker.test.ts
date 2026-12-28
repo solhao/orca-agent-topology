@@ -4,13 +4,17 @@ import {
   collectLineageIds,
   computeEdgePath,
   eventsForNode,
-  groupSessionTimeline,
   navigateGraphKey,
+  resolveDefaultSelection,
   resolveFocusSelection,
   shortModelName
 } from './model.ts'
-import type { SessionTimelineItem, TopologySnapshot } from './protocol.ts'
+import type { TopologySnapshot } from './protocol.ts'
 import * as main from './worker.ts'
+import { matchFocus } from './agents.ts'
+
+// Even a mock host runs the worker's own Node code. Never consult a real profile in tests.
+process.env.ORCA_AGENT_TOPOLOGY_DISABLE_LOCAL_DB = '1'
 
 const READ_ONLY_CAPABILITIES = ['workspace:read', 'agent:read', 'history:read', 'storage:own']
 
@@ -177,6 +181,7 @@ test('worker records status transitions, computes duration, and persists timelin
   })
 
   const snapshot = await worker.request('topology.snapshot')
+  assert.equal(snapshot.agents.find(a => a.sessionId === 'sess-1')?.state, 'attention')
   assert.equal(snapshot.timeline.length, 2)
   assert.equal(snapshot.timeline[1]?.state, 'attention')
   assert.equal(snapshot.timeline[1]?.previousState, 'working')
@@ -305,7 +310,7 @@ test('topology graph preserves stable card ordering when agent state changes', (
     activeOnly: true,
     includeHistory: false
   })
-  const beforeOrder = beforeGraph.columns[2][0]!.nodes.map((node) => node.id)
+  const beforeOrder = beforeGraph.columns[2].map((node) => node.id)
   assert.deepEqual(beforeOrder, ['agent:agent-first', 'agent:agent-second'])
 
   // Flip agent-second to attention and agent-first to working: card order must stay identical.
@@ -323,7 +328,7 @@ test('topology graph preserves stable card ordering when agent state changes', (
     includeHistory: false
   })
   assert.deepEqual(
-    afterGraph.columns[2][0]!.nodes.map((node) => node.id),
+    afterGraph.columns[2].map((node) => node.id),
     beforeOrder
   )
 
@@ -333,9 +338,10 @@ test('topology graph preserves stable card ordering when agent state changes', (
     activeOnly: true,
     includeHistory: false
   })
-  assert.equal(filtered.columns[2][0]!.nodes.length, 1)
-  assert.ok(filtered.contextIds.has('project:p-1'))
-  assert.ok(filtered.contextIds.has('workspace:ws-1'))
+  assert.equal(filtered.columns[2].length, 1)
+  assert.deepEqual(filtered.columns[0].map(node => node.id), ['project:p-1'])
+  assert.deepEqual(filtered.columns[1].map(node => node.id), ['workspace:ws-1'])
+  assert.equal(filtered.columns[1][0]?.counts.working, 0)
 
   // Lineage, keyboard navigation, timeline lookup and edge path.
   const lineage = collectLineageIds(beforeGraph, 'agent:agent-second')
@@ -346,85 +352,427 @@ test('topology graph preserves stable card ordering when agent state changes', (
   assert.equal(navigateGraphKey(beforeGraph, 'agent:agent-second', 'ArrowLeft'), 'workspace:ws-1')
 
   const secondNode = beforeGraph.nodeById.get('agent:agent-second')!
-  assert.equal(eventsForNode(baseSnapshot, secondNode, 'brief').length, 1)
-  const d = computeEdgePath({ x: 0, y: 0, w: 160, h: 60 }, { x: 200, y: 80, w: 160, h: 60 })
-  assert.ok(d.startsWith('M 160.0 30.0 C '))
+  assert.equal(eventsForNode(baseSnapshot, secondNode).length, 1)
+  assert.deepEqual([...lineage].sort(), ['agent:agent-second', 'project:p-1', 'workspace:ws-1'])
+  assert.equal(beforeGraph.edges.length, 3)
+  assert.equal(filtered.edges.length, 2)
+  assert.equal(resolveDefaultSelection(filtered, 'agent:agent-first'), 'agent:agent-second')
 
   // Focus selection tracks the exact focused agent first, then falls back to workspace.
   assert.equal(resolveFocusSelection(beforeGraph, 'ws-1', 'agent-second'), 'agent:agent-second')
   assert.equal(resolveFocusSelection(beforeGraph, 'ws-1', 'missing'), 'agent:agent-second')
 
-  // Short model label and rich session timeline grouping.
+  // Short model label.
   assert.equal(shortModelName('acme/demo-model-pro'), 'demo-model-pro')
   assert.equal(shortModelName('claude-4.5-sonnet'), 'claude-4.5-sonnet')
-  const sampleItems: SessionTimelineItem[] = [
-    {
-      id: 'u1',
-      timestamp: 1000,
-      kind: 'user',
-      title: '你',
-      text: '帮我查下报错',
-      toolName: null,
-      status: null,
-      durationMs: null,
-      exitCode: null,
-      filePath: null
-    },
-    {
-      id: 't1',
-      timestamp: 1100,
-      kind: 'tool',
-      title: '读取 src/worker.ts',
-      text: '/tmp/src/worker.ts',
-      toolName: 'read_file',
-      status: 'completed',
-      durationMs: 120,
-      exitCode: null,
-      filePath: '/tmp/src/worker.ts'
-    },
-    {
-      id: 't2',
-      timestamp: 1200,
-      kind: 'diff',
-      title: '修改 src/worker.ts',
-      text: '/tmp/src/worker.ts',
-      toolName: 'diff',
-      status: 'completed',
-      durationMs: null,
-      exitCode: null,
-      filePath: '/tmp/src/worker.ts'
-    },
-    {
-      id: 'a1',
-      timestamp: 1500,
-      kind: 'assistant',
-      title: '分身',
-      text: '已经修好了。',
-      toolName: null,
-      status: null,
-      durationMs: null,
-      exitCode: null,
-      filePath: null
-    }
-  ]
-  const briefGrouped = groupSessionTimeline(sampleItems, 'brief')
-  assert.equal(briefGrouped.length, 3)
-  assert.equal(briefGrouped[1]?.kind, 'step-group')
-  if (briefGrouped[1]?.kind === 'step-group') {
-    assert.equal(briefGrouped[1].steps.length, 2)
-    assert.ok(briefGrouped[1].summary.startsWith('已完成 2 步：'))
-  }
-  const runningGrouped = groupSessionTimeline(
-    [
-      sampleItems[1]!,
-      { ...sampleItems[2]!, id: 't3', status: 'running', title: '运行 npm test' }
-    ],
-    'brief'
+})
+
+test('adjacent columns use a shared trunk, pointing at the centre of each child', () => {
+  const parent = { x: 10, y: 130, w: 108, h: 70 }
+  const child = { x: 144, y: 130, w: 130, h: 70 }
+  assert.equal(computeEdgePath(parent, child), 'M 118 165 H 144')
+  assert.equal(
+    computeEdgePath(parent, { ...child, y: 20 }),
+    'M 118 165 H 124 Q 131 165 131 158 V 62 Q 131 55 138 55 H 144'
   )
-  assert.equal(runningGrouped[0]?.kind, 'step-group')
-  if (runningGrouped[0]?.kind === 'step-group') {
-    assert.ok(runningGrouped[0].summary.includes('正在执行（第 2 步）：运行 npm test'))
+  assert.equal(
+    computeEdgePath(parent, { ...child, y: 2150 }),
+    'M 118 165 H 124 Q 131 165 131 172 V 2178 Q 131 2185 138 2185 H 144'
+  )
+  assert.equal(
+    computeEdgePath(parent, { ...child, y: 131 }),
+    'M 118 165 H 130.5 Q 131 165 131 165.5 V 165.5 Q 131 166 131.5 166 H 144'
+  )
+})
+
+test('compact project edges leave the bottom port and turn into workspace cards from the left', () => {
+  const project = { x: 0, y: 0, w: 260, h: 36 }
+  const workspace = { x: 26, y: 48, w: 90, h: 70 }
+  assert.equal(computeEdgePath(project, workspace, true), 'M 10 36 V 76 Q 10 83 17 83 H 26')
+  assert.equal(
+    computeEdgePath({ ...project, y: 100 }, workspace, true),
+    'M 10 136 V 90 Q 10 83 17 83 H 26'
+  )
+})
+
+test('history, focus and keyboard navigation follow visible branches across workspaces', async () => {
+  const worker = await mountWorker(main, { host: buildSampleHost() })
+  const snapshot = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  const live = snapshot.agents.find(a => a.isLive)!
+  const second = { ...live, workspaceId: 'ws-b', projectId: 'proj-chat', id: 'other', isFocusedSession: false }
+  snapshot.agents.push(second)
+  const graph = buildTopologyGraph(snapshot, { filter: 'all', includeHistory: true, activeOnly: true })
+  const history = graph.edges.find(edge => edge.isHistory)!
+  assert.equal(history.fromId, 'workspace:ws-a')
+  assert.deepEqual([...collectLineageIds(graph, 'agent:other')], [
+    'agent:other', 'workspace:ws-b', 'project:proj-chat'
+  ])
+  assert.deepEqual([...collectLineageIds(graph, 'workspace:ws-a')].sort(), [
+    'project:proj-demo', 'workspace:ws-a', history.toId, 'agent:' + live.id
+  ].sort())
+  assert.equal(navigateGraphKey(graph, 'agent:other', 'ArrowDown'), 'agent:' + live.id)
+  assert.equal(navigateGraphKey(graph, history.toId, 'Home'), 'agent:other')
+  assert.equal(navigateGraphKey(graph, 'agent:other', 'End'), history.toId)
+  assert.equal(navigateGraphKey(graph, 'agent:other', 'ArrowUp'), null)
+  const filtered = buildTopologyGraph(snapshot, { filter: 'working', includeHistory: true, activeOnly: true })
+  assert.equal(filtered.edges.some(edge => edge.isHistory), false)
+  assert.equal(resolveDefaultSelection(filtered, history.toId, 'ws-b', 'other'), 'agent:other')
+  const empty = buildTopologyGraph(snapshot, { filter: 'attention', includeHistory: true, activeOnly: true })
+  assert.equal(empty.edges.length, 0)
+  assert.equal(resolveDefaultSelection(empty, 'agent:other'), null)
+  assert.equal(navigateGraphKey(empty, null, 'Home'), null)
+})
+
+const change = {
+  workspaceId: 'ws-a',
+  paneKey: 'tab:pane',
+  terminalId: 't1',
+  sessionId: 'original',
+  title: 'First',
+  state: 'working',
+  receivedAt: 1000
+} as const
+
+test('events arriving while storage is loading survive startup and shutdown', async () => {
+  const host = buildSampleHost()
+  let finish!: (result: { value: never[] }) => void
+  host.respond('storage.get', () => new Promise(resolve => { finish = resolve }))
+  const worker = await mountWorker(main, { host })
+  const event = worker.emit('agent.status.changed', change)
+  finish({ value: [] })
+  await event
+  const snapshot = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  assert.equal(snapshot.timeline.length, 1)
+  assert.equal(snapshot.timeline[0]?.sessionId, 'original')
+})
+
+test('partial events retain one identity; pane reuse starts a fresh timeline', async () => {
+  const worker = await mountWorker(main, { host: buildSampleHost() })
+  await worker.request('topology.snapshot')
+  await worker.emit('agent.status.changed', change)
+  const pane = { workspaceId: 'ws-a', paneKey: change.paneKey, terminalId: 't1' }
+  await worker.emit('agent.status.changed', { ...pane, state: 'waiting', receivedAt: 4000 })
+  await worker.emit('agent.status.changed', { ...pane, sessionId: 'next', state: 'done', receivedAt: 5000 })
+  const { timeline } = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  assert.equal(timeline[2]?.previousState, null)
+  assert.equal(timeline[2]?.durationMs, null)
+  assert.notEqual(timeline[2]?.agentTitle, 'First')
+  assert.equal(timeline[0]?.agentId, timeline[1]?.agentId)
+})
+
+test('a reused terminal cannot transfer a failed outcome to a different session', async () => {
+  const worker = await mountWorker(main, { host: buildSampleHost() })
+  await worker.emit('agent.status.changed', {
+    ...change, terminalId: 'term-1', mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: 1000 }
+  })
+  const { agents } = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  const listed = agents.find(agent => agent.sessionId === 'sess-1')!
+  assert.equal(listed.outcome, null)
+  assert.equal(listed.paneKey, null)
+})
+
+test('two anonymous listings do not collapse into the first observation in their workspace', async () => {
+  const host = buildSampleHost()
+  const item = { terminalId: null, title: 'A', agent: 'codex', state: 'working', stateStartedAt: 1000 }
+  host.respond('agents.list', { agents: [item, { ...item, title: 'B' }] })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', change)
+  const { agents } = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  assert.deepEqual(agents.filter(a => a.title === 'A' || a.title === 'B').map(a => a.title), ['A', 'B'])
+})
+
+test('closed sessions become history instead of remaining live from a stale event', async () => {
+  const host = buildSampleHost()
+  host.respond('agents.list', { agents: [] })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', { ...change, sessionId: 'sess-old' })
+  const snapshot = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  assert.equal(snapshot.agents.find(agent => agent.sessionId === 'sess-old')?.isHistoryOnly, true)
+})
+
+test('a sessionless listing on a reused terminal does not expose the previous journal', async () => {
+  const host = buildSampleHost()
+  host.respond('agents.list', { agents: [
+    { terminalId: 'shared', title: 'New', agent: 'codex', state: 'working', stateStartedAt: 3000 }
+  ] })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', {
+    ...change, terminalId: 'shared', sessionId: 'sess-old', state: 'done'
+  })
+  const { agents } = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  const current = agents.find(agent => agent.title === 'New')!
+  assert.equal(current.sessionId, null)
+  assert.equal(current.orcaSessionId, null)
+  assert.equal(agents.find(agent => agent.sessionId === 'sess-old')?.isHistoryOnly, true)
+})
+
+test('a remote agent cannot address a local journal even with an identical native id', async () => {
+  const host = buildSampleHost()
+  host.respond('workspace.list', { workspaces: [{
+    id: 'ws-a', name: 'remote', projectId: 'proj-demo', kind: 'worktree', path: '/tmp/demo',
+    branch: 'main', hostId: 'ssh:example'
+  }], truncated: false })
+  const worker = await mountWorker(main, { host })
+  try {
+    const { agents } = await worker.request('topology.snapshot')
+    const remote = agents.find(agent => agent.terminalId === 'term-1')!
+    assert.equal(remote.sessionId, null)
+    assert.equal(remote.orcaSessionId, null)
+    assert.equal(remote.totalTokens, null)
+    assert.equal(agents.length, 1)
+    await assert.rejects(worker.request('session.detail', {
+      agentId: remote.id, sessionId: 'sess-1', orcaSessionId: null
+    }))
+  } finally {
+    await worker.deactivate()
   }
-  assert.equal(groupSessionTimeline(sampleItems, 'steps').length, 4)
-  assert.equal(groupSessionTimeline(sampleItems, 'chat').length, 2)
+})
+
+test('detail reads require the exact agent/session pair from the latest snapshot', async () => {
+  const worker = await mountWorker(main, { host: buildSampleHost() })
+  const { agents } = await worker.request('topology.snapshot')
+  const agent = agents.find(a => a.sessionId === 'sess-1')!
+  const query = { agentId: agent.id, sessionId: agent.sessionId, orcaSessionId: agent.orcaSessionId }
+  const result = await worker.request('session.detail', query)
+  try {
+    await assert.rejects(worker.request('session.detail', { ...query, sessionId: 'sess-old' }))
+    await assert.rejects(worker.request('session.detail', { ...query, orcaSessionId: 'other' }))
+  } finally {
+    await worker.deactivate()
+  }
+  assert.deepEqual(result.items, [])
+})
+
+test('workspace ownership beats reused terminal and pane ids in the activity feed', async () => {
+  const worker = await mountWorker(main, { host: buildSampleHost() })
+  await worker.request('topology.snapshot')
+  await worker.emit('agent.status.changed', { ...change, terminalId: 'term-1', workspaceId: 'ws-b' })
+  const snapshot = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  const graph = buildTopologyGraph(snapshot, { activeOnly: false, includeHistory: false, filter: 'all' })
+  assert.equal(snapshot.timeline.length, 1)
+  for (const id of ['workspace:ws-a', 'project:proj-demo']) {
+    assert.equal(eventsForNode(snapshot, graph.nodeById.get(id)!).length, 0)
+  }
+})
+
+test('empty workspaces do not count as matching agents in a state filter', async () => {
+  const worker = await mountWorker(main, { host: buildSampleHost() })
+  const snapshot = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  snapshot.workspaces[1]!.rawState = 'permission'
+  const graph = buildTopologyGraph(snapshot, { activeOnly: true, includeHistory: false, filter: 'attention' })
+  assert.equal(snapshot.counts.attention, 0)
+  assert.equal(graph.nodes.length, 0)
+})
+
+test('a focused workspace beyond the scan limit is read and the partial coverage is reported', async () => {
+  const host = buildSampleHost()
+  const workspaces = Array.from({ length: 50 }, (_, index) => ({
+    id: 'w' + index, name: 'w' + index, projectId: 'p', kind: 'worktree', path: '/tmp/w' + index,
+    branch: 'main', hostId: 'local',
+    status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: null }
+  }))
+  host.respond('workspace.readContext', { workspaceId: 'w49', displayName: 'w49', branch: 'main', terminals: [] })
+  host.respond('workspace.list', { workspaces, truncated: false })
+  host.respond('agents.list', { agents: [] })
+  const worker = await mountWorker(main, { host })
+  const snapshot = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  assert.equal(host.callsOf('agents.list').length, 48)
+  assert.ok(host.callsOf('agents.list').some(params => (params as { workspaceId: string }).workspaceId === 'w49'))
+  assert.ok(snapshot.warnings.length > 0)
+})
+
+test('a listed terminal and a running history row are one agent when events supply the session ID', async () => {
+  const host = buildSampleHost()
+  host.respond('agents.list', { agents: [
+    { terminalId: 'term-1', title: 'listed', agent: 'codex', state: 'working', stateStartedAt: 500 }
+  ] })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', { ...change, terminalId: 'term-1', sessionId: 'sess-1' })
+  const snapshot = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  assert.equal(snapshot.counts.liveAgents, 1)
+  assert.equal(snapshot.agents.find(agent => agent.terminalId === 'term-1')?.sessionId, 'sess-1')
+})
+
+test('an event during a slow scan schedules fresh data', async () => {
+  const host = buildSampleHost()
+  let release!: () => void
+  let started!: () => void
+  const scanning = new Promise<void>(resolve => { started = resolve })
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  let calls = 0
+  host.respond('workspace.list', async () => {
+    calls++
+    const name = calls === 1 ? 'before' : 'after'
+    started()
+    await blocked
+    return { workspaces: [{ id: 'ws-a', kind: 'worktree', name, path: '/tmp/w', branch: 'main', hostId: 'local' }], truncated: false }
+  })
+  const worker = await mountWorker(main, { host })
+  const initial = worker.request('topology.snapshot')
+  await scanning
+  const emission = worker.emit('workspace.changed', { context: null })
+  await new Promise(resolve => setTimeout(resolve, 230))
+  release()
+  await Promise.all([initial, emission])
+  await new Promise(resolve => setTimeout(resolve, 230))
+  await worker.deactivate()
+  assert.equal(calls, 2)
+  const post = worker.posts.at(-1)?.payload as { snapshot: TopologySnapshot }
+  assert.equal(post.snapshot.workspaces[0]?.name, 'after')
+})
+
+test('focus requires consistent identifiers in the correct workspace, even with duplicate labels', async () => {
+  const worker = await mountWorker(main, { host: buildSampleHost() })
+  const { agents } = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  const first = agents.find(agent => agent.isLive)!
+  const focus = {
+    activeTabId: null, tabLabel: first.title, worktreeId: 'ws-a',
+    terminalId: null, nativeSessionId: null, orcaSessionId: 'absent'
+  }
+  assert.equal(matchFocus(agents, 'ws-a', focus), null)
+  assert.equal(matchFocus(agents, 'ws-a', { ...focus, orcaSessionId: first.sessionId }), first)
+  assert.equal(matchFocus(agents, 'ws-b', { ...focus, nativeSessionId: first.sessionId }), null)
+  const duplicate = { ...first, sessionId: 'duplicate', id: 'duplicate' }
+  assert.equal(matchFocus([...agents, duplicate], 'ws-a', { ...focus, orcaSessionId: null }), null)
+})
+
+test('a missing session id never picks one of multiple active panes in the same terminal', async () => {
+  const host = buildSampleHost()
+  host.respond('agents.list', { agents: [
+    { terminalId: 'shared', title: 'Unknown', agent: 'codex', state: 'working', stateStartedAt: 500 }
+  ] })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', { ...change, terminalId: 'shared' })
+  await worker.emit('agent.status.changed', { ...change, paneKey: 'tab:second', sessionId: 'another', terminalId: 'shared' })
+  const { agents } = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  const unknown = agents.find(a => a.title === 'Unknown')!
+  assert.equal(unknown.sessionId, null)
+  assert.equal(unknown.paneKey, null)
+})
+
+test('a failed storage write is retried on shutdown', async () => {
+  const host = buildSampleHost()
+  let attempts = 0
+  host.respond('storage.set', () => {
+    if (++attempts === 1) throw new Error('transient')
+    return { ok: true }
+  })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', change)
+  await new Promise(resolve => setTimeout(resolve, 550))
+  await worker.deactivate()
+  assert.equal(attempts, 2)
+})
+
+test('an unreadable store is never overwritten with a partial timeline', async () => {
+  const host = buildSampleHost()
+  host.respond('storage.get', () => { throw new Error('unavailable') })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', change)
+  const snapshot = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  assert.equal(snapshot.timeline.length, 1)
+  assert.equal(host.callsOf('storage.set').length, 0)
+})
+
+test('a missed workspace scan does not revive observations in a deleted workspace', async () => {
+  const host = buildSampleHost()
+  host.respond('agents.list', { agents: [] })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', change)
+  await worker.emit('workspace.removed', { workspaceId: 'ws-a', kind: 'worktree', path: '/tmp/ws-a' })
+  const snapshot = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  assert.ok(!snapshot.agents.some(a => a.sessionId === change.sessionId))
+  assert.equal(snapshot.timeline.length, 1)
+})
+
+test('valid timeline.v1 records survive migration, invalid states cannot enter the graph', async () => {
+  const host = buildSampleHost()
+  const stored = {
+    id: 'old', agentId: 'session:sess-1', sessionId: 'sess-1', timestamp: 123,
+    state: 'done', rawState: 'done', agentTitle: 'Existing', workspaceId: 'ws-a'
+  }
+  host.respond('storage.get', { value: [stored, { ...stored, rawState: 'unknown' }] })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', change)
+  const snapshot = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  assert.deepEqual(snapshot.timeline.map(evt => evt.agentTitle), ['Existing', 'First'])
+  assert.equal(snapshot.agents.find(agent => agent.sessionId === 'sess-1')?.firstSeenAt, 123)
+  assert.equal(snapshot.timeline[0]?.projectId, 'proj-demo')
+})
+
+test('shutdown drains an in-flight write before persisting a newer immutable snapshot', async () => {
+  const host = buildSampleHost()
+  const completed: number[] = []
+  let release!: () => void
+  let started!: () => void
+  const writing = new Promise<void>(resolve => { started = resolve })
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  host.respond('storage.set', async ({ value }: { value: unknown[] }) => {
+    if (value.length === 1) {
+      started()
+      await blocked
+    }
+    completed.push(value.length)
+    return { ok: true }
+  })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', change)
+  await writing
+  const emitted = worker.emit('agent.status.changed', { ...change, state: 'waiting', receivedAt: 4000 })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  const shutdown = worker.deactivate()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  release()
+  await Promise.all([emitted, shutdown])
+  assert.deepEqual(completed, [1, 2])
+})
+
+test('two sessionless rows in one terminal stay distinct and cannot consume one pane twice', async () => {
+  const host = buildSampleHost()
+  const item = { terminalId: 'shared', title: 'A', agent: 'codex', state: 'working', stateStartedAt: 500 }
+  host.respond('agents.list', { agents: [item, { ...item, title: 'B' }] })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', { ...change, terminalId: 'shared' })
+  const { agents } = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  const rows = agents.filter(agent => agent.terminalId === 'shared')
+  assert.equal(rows.length, 2)
+  assert.ok(rows.every(agent => !agent.sessionId))
+})
+
+test('deactivation suppresses late publication of an already-started refresh', async () => {
+  const host = buildSampleHost()
+  let release!: () => void
+  let started!: () => void
+  const pending = new Promise<void>(resolve => { started = resolve })
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  host.respond('workspace.list', async () => {
+    started()
+    await blocked
+    return { workspaces: [], truncated: false }
+  })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('workspace.changed', { context: null })
+  await pending
+  const shutdown = worker.deactivate()
+  release()
+  await shutdown
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(worker.posts.length, 0)
 })

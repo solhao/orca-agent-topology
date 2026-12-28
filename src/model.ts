@@ -4,7 +4,6 @@ import type {
   ProjectRecord,
   RawAgentState,
   RawWorkspaceState,
-  SessionTimelineItem,
   TimelineEvent,
   TopologySnapshot,
   VisualState,
@@ -12,20 +11,6 @@ import type {
 } from './protocol.ts'
 
 export type NodeFilter = 'all' | 'working' | 'attention' | 'done'
-export type TimelineDensity = 'brief' | 'steps' | 'chat'
-
-export type TimelineRenderEntry =
-  | { kind: 'item'; item: SessionTimelineItem }
-  | {
-      kind: 'step-group'
-      id: string
-      timestamp: number
-      steps: SessionTimelineItem[]
-      summary: string
-      hasFailure: boolean
-      isRunning: boolean
-    }
-
 export interface BuildOptions {
   filter: NodeFilter
   activeOnly: boolean
@@ -66,36 +51,19 @@ export interface TopologyNode {
   agent?: AgentRecord
 }
 
-export interface ColumnGroup {
-  key: string
-  parentId: string | null
-  label: string | null
-  nodes: TopologyNode[]
-}
-
 export interface TopologyEdge {
-  id: string
   fromId: string
   toId: string
   kind: 'project-workspace' | 'workspace-agent'
   isHistory: boolean
 }
 
-export interface TreeRow {
-  node: TopologyNode
-  depth: number
-  hasChildren: boolean
-  isContext: boolean
-}
-
 export interface TopologyGraph {
   nodes: TopologyNode[]
   nodeById: Map<string, TopologyNode>
   childrenById: Map<string, TopologyNode[]>
-  columns: [ColumnGroup[], ColumnGroup[], ColumnGroup[]]
+  columns: [TopologyNode[], TopologyNode[], TopologyNode[]]
   edges: TopologyEdge[]
-  contextIds: Set<string>
-  treeRows: TreeRow[]
   hiddenWorkspaceCount: number
   activeOnlyFallback: boolean
 }
@@ -142,27 +110,6 @@ export function stateLabel(state: VisualState, rawState?: RawAgentState | RawWor
   if (state === 'done') return '已完成'
   if (state === 'history') return '历史会话'
   return '空闲'
-}
-
-export function rawStateLabel(raw: RawAgentState | RawWorkspaceState | null): string | null {
-  switch (raw) {
-    case 'working':
-      return 'working'
-    case 'blocked':
-      return 'blocked'
-    case 'waiting':
-      return 'waiting'
-    case 'done':
-      return 'done'
-    case 'permission':
-      return 'permission'
-    case 'active':
-      return 'active'
-    case 'inactive':
-      return 'inactive'
-    default:
-      return null
-  }
 }
 
 export function outcomeLabel(outcome: string | null): string | null {
@@ -317,9 +264,13 @@ function summarizeCounts(counts: NodeSummaryCounts): string | null {
 }
 
 export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOptions): TopologyGraph {
-  const visibleAgents = snapshot.agents.filter((agent) => options.includeHistory || !agent.isHistoryOnly)
+  // Filter the leaves first. Counts, state and navigation then describe the
+  // same visible branches; an empty workspace can never impersonate an agent.
+  const filtering = options.filter !== 'all'
   const agentsByWorkspace = new Map<string, AgentRecord[]>()
-  for (const agent of visibleAgents) {
+  for (const agent of snapshot.agents) {
+    if (agent.isHistoryOnly && (!options.includeHistory || filtering)) continue
+    if (filtering && agent.state !== options.filter) continue
     const list = agentsByWorkspace.get(agent.workspaceId)
     if (list) list.push(agent)
     else agentsByWorkspace.set(agent.workspaceId, [agent])
@@ -356,6 +307,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
 
   const workspacesByProject = new Map<string, WorkspaceRecord[]>()
   for (const ws of retainedWorkspaces) {
+    if (filtering && !agentsByWorkspace.has(ws.id)) continue
     const list = workspacesByProject.get(ws.projectId)
     if (list) list.push(ws)
     else workspacesByProject.set(ws.projectId, [ws])
@@ -391,21 +343,30 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
     .filter((project) => {
       const children = workspacesByProject.get(project.id) ?? []
       if (children.length > 0) return true
-      return !options.activeOnly && !project.hidden
+      return !filtering && !options.activeOnly && !project.hidden
     })
     .sort((a, b) => {
       const byName = compareStrings(a.name, b.name)
       return byName !== 0 ? byName : compareStrings(a.id, b.id)
     })
 
-  const allNodes: TopologyNode[] = []
+  const nodes: TopologyNode[] = []
+  const columns: TopologyGraph['columns'] = [[], [], []]
+  const edges: TopologyEdge[] = []
   const nodeById = new Map<string, TopologyNode>()
   const childrenById = new Map<string, TopologyNode[]>()
 
   const pushNode = (node: TopologyNode): void => {
-    allNodes.push(node)
+    nodes.push(node)
+    columns[node.layer].push(node)
     nodeById.set(node.id, node)
     if (node.parentId) {
+      edges.push({
+        fromId: node.parentId,
+        toId: node.id,
+        kind: node.layer === 1 ? 'project-workspace' : 'workspace-agent',
+        isHistory: node.isHistoryOnly
+      })
       const siblings = childrenById.get(node.parentId)
       if (siblings) siblings.push(node)
       else childrenById.set(node.parentId, [node])
@@ -429,14 +390,13 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
       }
     }
 
-    const workspaceNodes: TopologyNode[] = []
-    const agentNodesByWs = new Map<string, TopologyNode[]>()
+    const descendants: TopologyNode[] = []
 
     for (const ws of childWorkspaces) {
       const wsNodeId = `workspace:${ws.id}`
       const wsAgents = agentsByWorkspace.get(ws.id) ?? []
       const wsCounts = emptyCounts()
-      let wsState = normalizeWorkspaceState(ws.rawState)
+      let wsState: VisualState = filtering ? 'idle' : normalizeWorkspaceState(ws.rawState)
       let wsUpdatedAt = ws.lastActivityAt
       const builtAgents: TopologyNode[] = []
 
@@ -488,7 +448,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
       const terminalText = ws.terminalCount > 0 ? `${ws.terminalCount} 终端` : null
       const wsSubtitle = wsSummary ?? terminalText ?? (ws.focused ? '当前焦点工作区' : null)
 
-      workspaceNodes.push({
+      descendants.push({
         id: wsNodeId,
         kind: 'workspace',
         parentId: projectNodeId,
@@ -512,7 +472,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
         updatedAt: wsUpdatedAt,
         workspace: ws
       })
-      agentNodesByWs.set(wsNodeId, builtAgents)
+      for (const agent of builtAgents) descendants.push(agent)
     }
 
     const projectSummary = summarizeCounts(projectCounts)
@@ -544,133 +504,10 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
       project
     })
 
-    for (const wsNode of workspaceNodes) {
-      pushNode(wsNode)
-      for (const agentNode of agentNodesByWs.get(wsNode.id) ?? []) {
-        pushNode(agentNode)
-      }
-    }
+    for (const node of descendants) pushNode(node)
   }
 
-  // Apply state filter while keeping ancestor context nodes intact.
-  const keptIds = new Set<string>()
-  const contextIds = new Set<string>()
-
-  if (options.filter === 'all') {
-    for (const node of allNodes) keptIds.add(node.id)
-  } else {
-    const matchesFilter = (node: TopologyNode): boolean => {
-      if (node.isHistoryOnly) return false
-      if (node.kind === 'agent') return node.state === options.filter
-      if (node.kind === 'workspace') {
-        const children = childrenById.get(node.id) ?? []
-        if (children.some((child) => !child.isHistoryOnly)) return false
-        return node.state === options.filter
-      }
-      return false
-    }
-
-    const directMatchIds = new Set<string>()
-    for (const node of allNodes) {
-      if (matchesFilter(node)) {
-        directMatchIds.add(node.id)
-        keptIds.add(node.id)
-      }
-    }
-
-    for (const matchId of directMatchIds) {
-      let cursor = nodeById.get(matchId)?.parentId ?? null
-      while (cursor) {
-        keptIds.add(cursor)
-        if (!directMatchIds.has(cursor)) {
-          contextIds.add(cursor)
-        }
-        cursor = nodeById.get(cursor)?.parentId ?? null
-      }
-    }
-  }
-
-  const filteredNodes = allNodes.filter((node) => keptIds.has(node.id))
-  const filteredById = new Map<string, TopologyNode>()
-  const filteredChildrenById = new Map<string, TopologyNode[]>()
-  for (const node of filteredNodes) {
-    filteredById.set(node.id, node)
-    if (node.parentId && keptIds.has(node.parentId)) {
-      const list = filteredChildrenById.get(node.parentId)
-      if (list) list.push(node)
-      else filteredChildrenById.set(node.parentId, [node])
-    }
-  }
-
-  const columns: [ColumnGroup[], ColumnGroup[], ColumnGroup[]] = [[], [], []]
-  const rootProjects = filteredNodes.filter((node) => node.layer === 0)
-  if (rootProjects.length > 0) {
-    columns[0].push({ key: 'projects', parentId: null, label: null, nodes: rootProjects })
-  }
-
-  for (const projectNode of rootProjects) {
-    const wsChildren = filteredChildrenById.get(projectNode.id) ?? []
-    if (wsChildren.length > 0) {
-      columns[1].push({
-        key: `ws-of:${projectNode.id}`,
-        parentId: projectNode.id,
-        label: projectNode.title,
-        nodes: wsChildren
-      })
-    }
-    for (const wsNode of wsChildren) {
-      const agentChildren = filteredChildrenById.get(wsNode.id) ?? []
-      if (agentChildren.length > 0) {
-        columns[2].push({
-          key: `agents-of:${wsNode.id}`,
-          parentId: wsNode.id,
-          label: wsNode.title,
-          nodes: agentChildren
-        })
-      }
-    }
-  }
-
-  const edges: TopologyEdge[] = []
-  for (const node of filteredNodes) {
-    if (!node.parentId || !filteredById.has(node.parentId)) continue
-    edges.push({
-      id: `${node.parentId}->${node.id}`,
-      fromId: node.parentId,
-      toId: node.id,
-      kind: node.layer === 1 ? 'project-workspace' : 'workspace-agent',
-      isHistory: node.isHistoryOnly
-    })
-  }
-
-  const treeRows: TreeRow[] = []
-  const visitTree = (node: TopologyNode, depth: number): void => {
-    const children = filteredChildrenById.get(node.id) ?? []
-    treeRows.push({
-      node,
-      depth,
-      hasChildren: children.length > 0,
-      isContext: contextIds.has(node.id)
-    })
-    for (const child of children) {
-      visitTree(child, depth + 1)
-    }
-  }
-  for (const projectNode of rootProjects) {
-    visitTree(projectNode, 0)
-  }
-
-  return {
-    nodes: filteredNodes,
-    nodeById: filteredById,
-    childrenById: filteredChildrenById,
-    columns,
-    edges,
-    contextIds,
-    treeRows,
-    hiddenWorkspaceCount,
-    activeOnlyFallback
-  }
+  return { nodes, nodeById, childrenById, columns, edges, hiddenWorkspaceCount, activeOnlyFallback }
 }
 
 export function resolveFocusSelection(
@@ -761,16 +598,20 @@ export function breadcrumbPath(graph: TopologyGraph, selectedId: string | null):
   return chain
 }
 
-export function computeEdgePath(from: RectBox, to: RectBox): string {
-  const startX = from.x + from.w
-  const startY = from.y + from.h / 2
-  const endX = to.x
-  const endY = to.y + to.h / 2
-  const span = Math.max(24, Math.abs(endX - startX))
-  const curveOffset = Math.min(span * 0.48, 84)
-  const c1x = startX + curveOffset
-  const c2x = endX - curveOffset
-  return `M ${startX.toFixed(1)} ${startY.toFixed(1)} C ${c1x.toFixed(1)} ${startY.toFixed(1)}, ${c2x.toFixed(1)} ${endY.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`
+// Siblings share a vertical trunk inside the gap, even across hundreds of rows.
+// In compact graphs the project sits above both columns and feeds a left-hand trunk.
+export function computeEdgePath(from: RectBox, to: RectBox, stacked = false): string {
+  const x = stacked ? from.x + 10 : from.x + from.w
+  const y = stacked ? from.y + from.h : from.y + from.h / 2
+  const end = to.y + to.h / 2
+  const mid = stacked ? x : (x + to.x) / 2
+  const r = Math.min(7, Math.abs(end - y) / 2, Math.max(0, to.x - mid - 6))
+  const dy = Math.sign(end - y) * r
+  const start = `M ${x} ${y}`
+  if (end === y) return `${start} H ${to.x}`
+  if (r === 0) return `${start} L ${to.x} ${end}`
+  const bend = stacked ? '' : ` H ${mid - r} Q ${mid} ${y} ${mid} ${y + dy}`
+  return `${start}${bend} V ${end - dy} Q ${mid} ${end} ${mid + r} ${end} H ${to.x}`
 }
 
 export function navigateGraphKey(graph: TopologyGraph, currentId: string | null, key: string): string | null {
@@ -778,7 +619,7 @@ export function navigateGraphKey(graph: TopologyGraph, currentId: string | null,
   const current = currentId ? graph.nodeById.get(currentId) : undefined
   if (!current) return graph.nodes[0]?.id ?? null
 
-  const layerNodes = graph.columns[current.layer].flatMap((group) => group.nodes)
+  const layerNodes = graph.columns[current.layer]
   const indexInLayer = layerNodes.findIndex((node) => node.id === current.id)
 
   if (key === 'ArrowDown') {
@@ -809,122 +650,29 @@ export function navigateGraphKey(graph: TopologyGraph, currentId: string | null,
   return null
 }
 
-export function eventsForNode(
-  snapshot: TopologySnapshot,
-  node: TopologyNode,
-  density: TimelineDensity
-): TimelineEvent[] {
-  const childAgents =
-    node.kind === 'workspace' && node.workspace
-      ? snapshot.agents.filter((agent) => agent.workspaceId === node.workspace!.id)
-      : node.kind === 'project' && node.project
-        ? snapshot.agents.filter((agent) => agent.projectId === node.project!.id)
-        : []
-  const agentIds = new Set(childAgents.map((agent) => agent.id))
-  const sessionIds = new Set(childAgents.flatMap((agent) => (agent.sessionId ? [agent.sessionId] : [])))
-  const terminalIds = new Set(childAgents.flatMap((agent) => (agent.terminalId ? [agent.terminalId] : [])))
-  const paneKeys = new Set(childAgents.flatMap((agent) => (agent.paneKey ? [agent.paneKey] : [])))
+export function eventsForNode(snapshot: TopologySnapshot, node: TopologyNode): TimelineEvent[] {
+  // Only use a session match when ownership was absent from the event.
+  // Terminal and pane identifiers can be recycled by another workspace.
+  const workspaceIds = new Set(
+    snapshot.workspaces.filter(ws => ws.projectId === node.project?.id).map(ws => ws.id)
+  )
+  const sessionIds = new Set(snapshot.agents
+    .filter(agent => node.project ? agent.projectId === node.project.id : agent.workspaceId === node.workspace?.id)
+    .map(agent => agent.sessionId))
 
-  const matchesAnyChild = (event: TimelineEvent): boolean =>
-    agentIds.has(event.agentId) ||
-    (event.sessionId !== null && sessionIds.has(event.sessionId)) ||
-    (event.terminalId !== null && terminalIds.has(event.terminalId)) ||
-    (event.paneKey !== null && paneKeys.has(event.paneKey))
-
-  const matched = snapshot.timeline.filter((event) => {
-    if (density === 'chat') return false
-    if (density === 'brief' && !event.significant) return false
-    if (node.kind === 'agent' && node.agent) {
-      if (event.agentId === node.agent.id) return true
-      if (node.agent.sessionId && event.sessionId === node.agent.sessionId) return true
-      if (node.agent.terminalId && event.terminalId === node.agent.terminalId) return true
-      if (node.agent.paneKey && event.paneKey === node.agent.paneKey) return true
-      return false
+  return snapshot.timeline.filter(event => {
+    if (!event.significant) return false
+    if (node.project) {
+      if (event.projectId) return event.projectId === node.project.id
+      if (event.workspaceId) return workspaceIds.has(event.workspaceId)
+    } else if (node.workspace) {
+      if (event.projectId && event.projectId !== node.workspace.projectId) return false
+      if (event.workspaceId) return event.workspaceId === node.workspace.id
+    } else if (node.agent) {
+      if (event.workspaceId && event.workspaceId !== node.agent.workspaceId) return false
+      if (event.sessionId) return event.sessionId === node.agent.sessionId
+      return event.agentId === node.agent.id
     }
-    if (node.kind === 'workspace' && node.workspace) {
-      return event.workspaceId === node.workspace.id || matchesAnyChild(event)
-    }
-    if (node.kind === 'project' && node.project) {
-      return event.projectId === node.project.id || matchesAnyChild(event)
-    }
-    return false
-  })
-  return matched.sort((a, b) => a.timestamp - b.timestamp || compareStrings(a.id, b.id))
-}
-
-export function groupSessionTimeline(
-  items: readonly SessionTimelineItem[],
-  density: TimelineDensity
-): TimelineRenderEntry[] {
-  if (density === 'chat') {
-    return items
-      .filter(
-        (item) =>
-          item.kind === 'user' ||
-          item.kind === 'assistant' ||
-          item.kind === 'question' ||
-          item.kind === 'approval'
-      )
-      .map((item) => ({ kind: 'item', item }))
-  }
-
-  if (density === 'steps') {
-    return items.map((item) => ({ kind: 'item', item }))
-  }
-
-  const entries: TimelineRenderEntry[] = []
-  let buffer: SessionTimelineItem[] = []
-
-  const flushBuffer = (): void => {
-    if (buffer.length === 0) return
-    const failedSteps = buffer.filter((step) => step.status === 'failed')
-    const runningStep = [...buffer].reverse().find((step) => step.status === 'running')
-    const hasFailure = failedSteps.length > 0
-    const isRunning = runningStep !== undefined
-    const last = buffer[buffer.length - 1]!
-
-    let summary: string
-    if (buffer.length === 1) {
-      const only = buffer[0]!
-      if (isRunning) summary = `正在执行：${only.title}`
-      else if (hasFailure) summary = `执行失败：${only.title}`
-      else summary = `1 步操作：${only.title}`
-    } else if (isRunning && runningStep) {
-      summary = `正在执行（第 ${buffer.length} 步）：${runningStep.title}`
-    } else if (hasFailure) {
-      const firstFailed = failedSteps[failedSteps.length - 1]!
-      summary = `${buffer.length} 步操作（${failedSteps.length} 步失败）：${firstFailed.title}`
-    } else {
-      const previewTitles: string[] = []
-      for (const step of buffer) {
-        if (previewTitles.length < 2 && !previewTitles.includes(step.title)) {
-          previewTitles.push(step.title)
-        }
-      }
-      const suffix = buffer.length > previewTitles.length ? ' 等' : ''
-      summary = `已完成 ${buffer.length} 步：${previewTitles.join(' · ')}${suffix}`
-    }
-
-    entries.push({
-      kind: 'step-group',
-      id: `grp:${buffer[0]!.id}`,
-      timestamp: last.timestamp,
-      steps: buffer,
-      summary,
-      hasFailure,
-      isRunning
-    })
-    buffer = []
-  }
-
-  for (const item of items) {
-    if (item.kind === 'tool' || item.kind === 'diff') {
-      buffer.push(item)
-    } else {
-      flushBuffer()
-      entries.push({ kind: 'item', item })
-    }
-  }
-  flushBuffer()
-  return entries
+    return Boolean(event.sessionId && sessionIds.has(event.sessionId))
+  }).sort((a, b) => a.timestamp - b.timestamp || compareStrings(a.id, b.id))
 }
