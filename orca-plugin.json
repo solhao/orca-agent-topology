@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "agent-topology",
   "name": "agent 实况",
-  "version": "0.3.3",
-  "description": "按项目与工作区展示 Orca agent 拓扑、subagent 时间线与只读工作历史。",
+  "version": "0.3.4",
+  "description": "Track agents across Orca projects and workspaces, follow subagent timelines, and read each conversation separately.",
   "engines": {
     "orca": ">=1.4.300"
   },

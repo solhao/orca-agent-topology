@@ -1,57 +1,73 @@
-# agent 实况 (`agent-topology`)
+# Orca agent topology
 
-面向 [Orca](https://www.onorca.dev) 的只读侧栏插件。在同一张 **项目 → 工作区 → agent → subagent** 拓扑图中定位会话、查看状态和对话实况。
+A read-only sidebar for [Orca](https://www.onorca.dev). See which agents are working, which need your attention, and what each subagent did without switching between conversations.
 
-## 核心特性
+**Project → Workspace → agent → subagent**
 
-- **自适应拓扑**：有 subagent 且图区达到 660px 时四列对齐，否则 subagent 时间线缩进至 agent 下方；图区不足 440px 时项目节点移到上方，工作区与 agent 并排。两种布局都有 SVG 分支箭头，滚动长分支时父节点保持可见。悬停节点可读完整名称和更多信息。
-- **绿色链路**：选中节点有勾标和加粗边框，绿色连线标明上下游。「当前」指 Orca 焦点，不等于手动选择。运行中使用波形图标和状态文字，待处理使用感叹号，历史会话使用虚线。
-- **状态筛选**：点击顶部状态仅显示匹配项及其上级，再次点击取消。「仅看活跃」隐藏空闲工作区；「含历史」在未按状态筛选时可用。「跟随焦点」在切换工作区或会话时自动定位。
-- **subagent 时间线**：按开始时间排列，运行中和等待中的 subagent 单独显示，相邻的已结束记录默认折叠，失败会在折叠行提示。选中的 subagent 保持可见。点击展开后可查看模型回复、工具名称/状态/耗时，以及 Orca 提供的结果摘要。顶部统计和状态筛选只针对 agent。查看已关闭的父会话请打开「含历史」。
-- **自动同步**：同工作区切换已识别的会话时直接更新高亮，不等待历史扫描。面板可见时每 1.5 秒检查焦点和漏掉的推送，距离上次全量扫描满 15 秒时重新核对拓扑。手动刷新不复用点击前的扫描，连续点击会合并为一次追加读取。
-- **只读详情**：面板宽度达到 720px 时详情并排显示，较窄时点击节点进入详情，点击「返回拓扑」回到原位置。项目和工作区展示下属节点与动态；agent 只展示自己的对话，用户消息靠右、回复靠左，使用不同底色的气泡。停在底部时自动跟进，上翻阅读时保留位置，点击「回到最新」继续跟进。
+## Install
 
-## 键盘操作
-
-- `↑` / `↓` 在同层移动，`←` 到上级，`→` 到首个子节点，`Home` / `End` 到本层首尾。
-- `Enter` 进入详情，`Esc` 返回拓扑。焦点在详情内时方向键用于滚动。
-- `F` 定位当前会话（必要时清除状态筛选），`R` 刷新。
-
-## 权限与数据说明
-
-- **执行级别**：`trusted-worker`（在本地 Orca 宿主机运行只读 Node.js Worker）
-- **声明能力**：
-  - `workspace:read`：读取项目、工作区及终端元数据与变更事件
-  - `agent:read`：读取各工作区 agent 状态并订阅 `agent.status.changed`
-  - `history:read`：读取本地历史会话元数据
-  - `storage:own`：在插件私有存储中缓存最近的状态变更（含标题、时间、工作区及会话标识），不写入对话正文和工具参数
-- **本地只读数据库访问**：Worker 以 `readOnly: true` 方式读取本机 Orca 数据目录下的 `profile-state.db` 与 `agent-session-domain.db`，用于同步当前标签页、模型名及对话实况。不修改这些数据库，不发起网络请求，不提供发消息、终止、唤醒或执行终端命令等操作。
-- **本机数据与隐私**：插件根据当前系统的用户目录、Orca 活动配置自动定位数据，无需填写用户名、项目路径或账号。面板会显示本地项目名、路径和会话内容，分享屏幕或截图前请检查。需要关闭直接读取 Orca 数据库时，在启动 Orca 的环境中设置 `ORCA_AGENT_TOPOLOGY_DISABLE_LOCAL_DB=1`；宿主提供的工作区、状态与历史元数据仍可用。
-- **会话归属**：详情只接受最近一次拓扑快照中一致的 agent 和会话标识。重名、复用终端或多个分屏无法唯一匹配时，不根据名称猜测对话归属。远程工作区展示拓扑和状态，不用远程会话标识查询本机对话。日志读取异常时保留上次成功的内容，并提示重试。
-- **消息隔离**：仅读取 Orca 统一日志，不读取底层 agent 的原生文件。主消息必须是当前 epoch 的根消息且无 subagent 归属。子消息使用父会话 ID、epoch 和 subagent ID 三项定位，核对最新拓扑及可见关联后再读取。工具参数、输出、隐藏记录和推理不进入面板。监听数据库与 WAL 更新，按会话序号增量更新 subagent，打开详情时才查询正文。日志结构为 Orca 内部实现，缺少归属字段时不回退到混合查询。
-- **显示范围**：优先扫描当前工作区，单次最多扫描 48 个工作区。仅保留最近 240 条状态事件；常规历史最多 40 条、每工作区最多 5 条，另从本地日志补入最近 40 个有 subagent 的父会话（已移除但仍能通过项目 ID 确认归属的工作区仅在「含历史」下展示，不恢复目录）。主会话读取最近 60 条可见用户与模型消息，subagent 每页 60 条记录并可向前加载。每条最多保留 2,400 个 UTF-16 代码单元，过长会标注截断。
-
-## 安装
+Requires Orca **1.4.300 or later**. Install the latest tagged release from GitHub:
 
 ```sh
 orca plugin install solhao/orca-agent-topology
 ```
 
-## 本地校验与测试
+Review the requested access in Orca, then open the plugin in the right sidebar. The panel uses Chinese labels.
+
+## Explore the graph
+
+- **Follow the active conversation.** Switching tabs or workspaces moves the highlight. A green path shows your selection; the current-session marker identifies Orca's focus. Turn off focus following to keep inspecting another branch.
+- **Filter by status.** Select a status to show matching agents and their ancestors. Select it again to clear the filter. With no status filter, enable history to see closed conversations and previously active workspaces.
+- **Inspect a subagent.** Active and waiting subagents appear individually in start-time order. Consecutive finished entries collapse into a group that flags failures. Expand a group and select a node to read its replies, tool names, outcomes, and durations. A resumed subagent reappears as a separate node.
+- **Read without losing your place.** User messages appear on the right and replies on the left. Scroll up to pause automatic scrolling, or jump to the latest message to resume it. On narrow panels, go back to the graph to return to the same position.
+
+The graph uses a fourth column for subagents when there is room, or nests their timeline under the parent agent. Status counts refer to parent agents only.
+
+## Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| Up / Down | Move within the current level |
+| Left / Right | Go to the parent / first child |
+| Home / End | Go to the first / last node at this level |
+| Enter / Esc | Open details / return to the graph |
+| F | Find the current conversation, clearing the status filter if needed |
+| R | Refresh the graph |
+
+## Updates and history
+
+The panel listens for workspace, agent, and local journal changes. While visible, it checks focus and missed updates every 1.5 seconds and reconciles the graph after 15 seconds without a full scan. A manual refresh requests a new scan even if another is in progress.
+
+Each scan prioritizes the current workspace and covers up to 48 workspaces. Regular history includes up to 40 conversations, at most five per workspace. The local journal can supply up to 40 additional parent conversations with subagents. Removed workspaces appear only in history when their project can still be identified. The plugin never recreates them on disk.
+
+Parent details show the latest 60 visible messages. Subagent history loads 60 entries at a time. Long entries are marked when truncated at 2,400 UTF-16 code units.
+
+## Access and privacy
+
+This is a **trusted-worker** plugin. Its worker runs on the Orca host with the operating system access of your user account. The plugin does not send network requests, run terminal commands, or start, stop, or message agents.
+
+| Declared capability | Used for |
+| --- | --- |
+| `workspace:read` | Project, workspace, and terminal metadata and changes |
+| `agent:read` | Agent status and status changes |
+| `history:read` | Local session metadata from Orca |
+| `storage:own` | The latest 240 status events, including titles and identifiers, in private plugin storage |
+
+For tab focus, model details, and conversation history, the worker also opens Orca's local `profile-state.db` and `agent-session-domain.db` in read-only mode. It does not read provider transcript files. To disable direct database access, set `ORCA_AGENT_TOPOLOGY_DISABLE_LOCAL_DB=1` in the environment that launches Orca. Host-provided metadata and status events remain available.
+
+Parent replies are kept separate from subagent work. A subagent must match the parent session, current journal epoch, and subagent ID. Remote session IDs are never used to retrieve local conversations. The panel excludes hidden entries, reasoning, and raw tool inputs and outputs. If the journal format changes or ownership cannot be verified, the plugin does not fall back to a mixed transcript.
+
+The sidebar can display private paths, titles, and messages. Check what is visible before sharing a screenshot or your screen.
+
+## Validate a checkout
 
 ```sh
-export ORCA_AGENT_TOPOLOGY_DISABLE_LOCAL_DB=1
-# 为本地类型检查生成与当前 Orca 匹配的声明，无需提交 .orca/
-orca plugin types . --json
 orca plugin validate . --json
-orca plugin test . --json
 orca plugin check . --json
 ```
 
-自动化测试使用模拟宿主与内存 SQLite（需要支持 `node:sqlite` 的 Node.js），不读取真实会话。覆盖身份冲突、存储恢复与停机、慢扫描期间的更新、推送与手动刷新竞争、筛选、键盘导航和两种连线几何。
-
-`plugin check` 不会实际渲染 HTML 面板。检查布局时请在独立页面模拟 `orca.plugin.request` 和 `topology.updated`，不要用真实会话截图。至少检查 320px、720px 和宽屏下的明暗主题、密集分支、焦点跟随、长文本、空态、错误恢复及对话滚动。
+For TypeScript checks, run `orca plugin types . --json` to generate the local declarations, then run `tsc -p .`. The HTML panel needs a separate visual check in Orca.
 
 ## License
 
-MIT
+[MIT](LICENSE)

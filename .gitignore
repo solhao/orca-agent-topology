@@ -19,3 +19,13 @@ node_modules/
 *.jsonl
 *.jsonl.zst
 screenshots/
+
+# Keep local tests and their sample data out of published plugins
+*.test.*
+*.spec.*
+__tests__/
+__fixtures__/
+fixtures/
+test-data/
+testdata/
+tests/
