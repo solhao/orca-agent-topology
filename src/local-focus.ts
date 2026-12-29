@@ -2,6 +2,7 @@ import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs'
 import { homedir, platform } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { readChildJournal } from './subagents.ts'
 import type { SessionDetailRequest, SessionDetailResponse, SessionTimelineItem } from './protocol.ts'
 
 export interface LocalFocusInfo {
@@ -11,6 +12,8 @@ export interface LocalFocusInfo {
   nativeSessionId: string | null
   terminalId: string | null
   tabLabel: string | null
+  // Only populated for the exact chat and local workspace in the active profile.
+  chat?: { provider: string; state: 'working' | 'done'; at: number }
 }
 
 export interface SessionRecordMeta {
@@ -82,7 +85,33 @@ function parseJson<T>(raw: unknown): T | null {
 
 export function focusSignature(info: LocalFocusInfo | null): string {
   if (!info) return ''
-  return JSON.stringify(info)
+  // Turn activity is not a tab switch.
+  return JSON.stringify([info.worktreeId, info.activeTabId, info.orcaSessionId, info.nativeSessionId, info.terminalId])
+}
+
+// Chat tabs are not terminals. Orca can report an open, settled chat's
+// workspace as inactive with zero terminals and no recent history entry.
+export function chatWorktrees(db: DatabaseSync): string[] {
+  const rows = db.prepare(`
+    SELECT part_key, payload FROM profile_state_document_parts
+    WHERE domain = 'workspaceSession' AND part_key LIKE '["unifiedTabs",%'
+  `).all()
+  const ids: string[] = []
+  for (const row of rows) {
+    const key = parseJson<unknown[]>(row.part_key)
+    const tabs = parseJson<{ contentType?: string }[]>(row.payload)
+    if (typeof key?.[1] === 'string' && Array.isArray(tabs) && tabs.some(tab => tab?.contentType === 'agent-session')) {
+      ids.push(key[1])
+    }
+  }
+  return ids
+}
+
+export async function readLocalChatWorktrees(): Promise<string[]> {
+  const dir = resolveOrcaDataDir()
+  if (!dir) return []
+  const path = join(resolveActiveProfileDir(dir), 'profile-state.db')
+  return await readDatabase(path, chatWorktrees).catch(() => null) ?? []
 }
 
 export async function readLocalActiveFocus(): Promise<LocalFocusInfo | null> {
@@ -91,16 +120,36 @@ export async function readLocalActiveFocus(): Promise<LocalFocusInfo | null> {
   const profileDbPath = join(resolveActiveProfileDir(dataDir), 'profile-state.db')
   const focus = await readDatabase(profileDbPath, readProfileFocus).catch(() => null)
   if (focus?.orcaSessionId) {
-    const sessionId = focus.orcaSessionId
-    focus.nativeSessionId = await readDatabase(join(dataDir, 'agent-session-domain.db'), db => {
-      const row = db.prepare('SELECT adopted_native_id FROM agent_session_records WHERE session_id = ?').get(sessionId)
-      return typeof row?.adopted_native_id === 'string' ? row.adopted_native_id || null : null
+    await readDatabase(join(dataDir, 'agent-session-domain.db'), db => {
+      const row = db.prepare('SELECT adopted_native_id, record_json FROM agent_session_records WHERE session_id = ?').get(focus.orcaSessionId)
+      focus.nativeSessionId = typeof row?.adopted_native_id === 'string' ? row.adopted_native_id || null : null
+      const record = parseJson<{
+        location?: { executionHostId?: string; workspaceId?: string }
+        provider?: string
+        lastTurn?: { state?: string; at?: number }
+      }>(row?.record_json)
+      const turn = record?.lastTurn
+      if (record?.location?.executionHostId === 'local' && record.location.workspaceId === focus.worktreeId &&
+          typeof record.provider === 'string' && typeof turn?.at === 'number' &&
+          (turn.state === 'open' || turn.state === 'settled')) {
+        focus.chat = { provider: record.provider, state: turn.state === 'open' ? 'working' : 'done', at: turn.at }
+      }
     }).catch(() => null)
   }
   return focus
 }
 
-function readProfileFocus(db: DatabaseSync): LocalFocusInfo | null {
+export function readProfileFocus(db: DatabaseSync): LocalFocusInfo | null {
+  // Workspace, group and tab are separate rows. Never mix two commits.
+  db.exec('BEGIN')
+  try {
+    return readActiveTab(db)
+  } finally {
+    db.exec('ROLLBACK')
+  }
+}
+
+function readActiveTab(db: DatabaseSync): LocalFocusInfo | null {
   let orcaSessionId: string | null = null
   let terminalId: string | null = null
   let tabLabel: string | null = null
@@ -157,27 +206,68 @@ function readProfileFocus(db: DatabaseSync): LocalFocusInfo | null {
 export function watchLocalFocus(onChange: () => void): { dispose(): void } {
   const dataDir = resolveOrcaDataDir()
   if (!dataDir) return { dispose() {} }
-  const profileDir = resolveActiveProfileDir(dataDir)
+  return watchDatabase(resolveActiveProfileDir(dataDir), 'profile-state.db', onChange)
+}
+
+export function watchJournal(onChange: () => void): { dispose(): void } {
+  const dir = resolveOrcaDataDir()
+  return dir ? watchDatabase(dir, 'agent-session-domain.db', onChange) : { dispose() {} }
+}
+
+export async function withJournal<T>(read: (db: DatabaseSync) => T): Promise<T | null> {
+  const dir = resolveOrcaDataDir()
+  if (!dir) return null
+  return readDatabase(join(dir, 'agent-session-domain.db'), db => {
+    db.exec('BEGIN')
+    try {
+      return read(db)
+    } finally {
+      db.exec('ROLLBACK')
+    }
+  })
+}
+
+function watchDatabase(profileDir: string, file: string, onChange: () => void): { dispose(): void } {
   if (!existsSync(profileDir)) return { dispose() {} }
 
-  let watcher: FSWatcher | null = null
-  try {
-    watcher = watch(profileDir, (_eventType, filename) => {
-      if (filename && !filename.startsWith('profile-state.db')) return
-      onChange()
-    })
-  } catch {
-    return { dispose() {} }
+  // On macOS a directory watch may see WAL creation/removal but none of
+  // the commits while SQLite keeps the file open. Watch the inodes directly
+  // and use the directory to pick up replacements after checkpoint/rename.
+  const files = [file, file + '-wal']
+  const watchers = new Map<string, FSWatcher>()
+  let disposed = false
+
+  function attach(name: string): void {
+    if (disposed || watchers.has(name)) return
+    const path = name ? join(profileDir, name) : profileDir
+    if (!existsSync(path)) return
+    try {
+      const watcher = watch(path, (event, filename) => {
+        if (disposed || watchers.get(name) !== watcher) return
+        if (!name && filename && !files.includes(filename) && filename !== file + '-journal') return
+        if (name && event === 'rename') detach()
+        if (!name || event === 'rename') files.forEach(attach)
+        onChange()
+      })
+      function detach(): void {
+        if (watchers.get(name) === watcher) watchers.delete(name)
+        watcher.close()
+      }
+      watchers.set(name, watcher)
+      watcher.on('error', detach)
+    } catch {
+      // The WAL can disappear between existsSync and watch. A directory
+      // event or the visible panel's reconciliation will pick up changes.
+    }
   }
 
+  attach('')
+  files.forEach(attach)
   return {
     dispose() {
-      try {
-        watcher?.close()
-      } catch {
-        // Ignore close error.
-      }
-      watcher = null
+      disposed = true
+      for (const watcher of watchers.values()) watcher.close()
+      watchers.clear()
     }
   }
 }
@@ -294,10 +384,16 @@ export function readJournal(db: DatabaseSync, request: SessionDetailRequest): Se
   if (!meta || (orcaSessionId && orcaSessionId !== meta.orcaSessionId)) return null
   if (sessionId && sessionId !== meta.orcaSessionId && sessionId !== meta.nativeSessionId) return null
 
+  if (request.child) {
+    return readChildJournal(db, request, meta.orcaSessionId, extractMessageText, stripInternalMarkup)
+  }
+
+  // Scope before LIMIT so child bursts cannot displace the parent's own replies.
   const rows = db.prepare(
     `SELECT item_id, message_role, payload_json, ordinal
-     FROM journal_items
-     WHERE session_id = ? AND hidden = 0 AND kind = 'message'
+     FROM journal_items JOIN journal_chat_state USING (session_id, epoch)
+     WHERE session_id = ? AND hidden = 0 AND root = 1 AND producer_agent_id IS NULL
+       AND producer_parent_ref IS NULL AND kind = 'message'
        AND message_role IN ('user', 'assistant')
      ORDER BY ordinal DESC LIMIT 60`
   ).all(meta.orcaSessionId)
@@ -324,7 +420,8 @@ export async function readSessionDetail(request: SessionDetailRequest): Promise<
   const dir = resolveOrcaDataDir()
   if (dir && (request.sessionId || request.orcaSessionId)) {
     try {
-      const journal = await readDatabase(join(dir, 'agent-session-domain.db'), db => readJournal(db, request))
+      const journal = await withJournal(db => readJournal(db, request))
+      if (!journal && request.child) throw new Error('子会话已变更')
       if (journal) return journal
     } catch {
       // Do not leak paths or SQL via the panel bridge. Keep the last valid feed on failure.

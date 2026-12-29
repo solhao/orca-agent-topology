@@ -1,5 +1,6 @@
 import {
   breadcrumbPath,
+  childStateLabel,
   buildTopologyGraph,
   eventsForNode,
   formatClockTime,
@@ -43,6 +44,7 @@ const state = {
   selectedId: null as string | null,
   autoScrollPinned: true,
   expandedTitle: false,
+  expandedGroups: new Set<string>(),
   expandedMessages: new Set<string>()
 }
 
@@ -57,7 +59,8 @@ let deferredDetail = false
 const snapshots = createSnapshotFeed(
   () => orca.plugin.request('topology.snapshot'),
   applyIncomingSnapshot,
-  hasActiveTextSelection,
+  change => hasActiveTextSelection() &&
+    (change instanceof Error || !state.followFocus || !focusChanged(change)),
   busy => {
     state.refreshing = busy
     rootEl.querySelector('[data-key="refresh"]')?.setAttribute('aria-busy', String(busy))
@@ -279,9 +282,9 @@ function renderTopBar(snapshot: TopologySnapshot | null, graph: TopologyGraph | 
     if (count >= 100) filters.classList.add('dense')
     const active = state.filter === kind
     const label = labels[kind]
-    const btn = button(kind, 'filter', active ? '取消筛选，显示全部状态' : `仅显示${label}分身`, () => {
+    const btn = button(kind, 'filter', active ? '取消筛选，显示全部状态' : `仅显示${label} agent`, () => {
       state.filter = active ? 'all' : kind
-      render({ reveal: true })
+      render({ reveal: true, follow: active && state.followFocus })
     })
     btn.setAttribute('aria-pressed', String(active))
     btn.disabled = !active && !count
@@ -305,7 +308,7 @@ function renderTopBar(snapshot: TopologySnapshot | null, graph: TopologyGraph | 
     render({ reveal: true })
   })
   const historyTip = state.filter !== 'all' ? '取消状态筛选后可显示历史会话'
-    : `显示 ${snapshot?.counts.history ?? 0} 条近期历史会话`
+    : `显示 ${snapshot?.counts.history ?? 0} 条历史会话，含 subagent 工作记录`
   const history = toggle('history', '含历史', state.includeHistory && state.filter === 'all', historyTip, () => {
     state.includeHistory = !state.includeHistory
     render({ reveal: true })
@@ -326,7 +329,8 @@ function renderTopBar(snapshot: TopologySnapshot | null, graph: TopologyGraph | 
   }
   locate.append(icon('locate'))
   controls.append(active, history, follow)
-  const refresh = button('refresh', 'icon-btn', '立即刷新（R）', () => void snapshots.refresh())
+  const refresh = button('refresh', 'icon-btn', '立即刷新（R）', () => void snapshots.refresh(true))
+  if (snapshot) refresh.title += ` · 上次更新 ${formatClockTime(snapshot.generatedAt)}`
   refresh.setAttribute('aria-label', '刷新')
   refresh.setAttribute('aria-busy', String(state.refreshing))
   refresh.append(icon('refresh'))
@@ -341,13 +345,23 @@ function renderTopBar(snapshot: TopologySnapshot | null, graph: TopologyGraph | 
 }
 
 function renderMessageCard(item: SessionTimelineItem, now: number): HTMLElement {
+  if (item.kind === 'tool') {
+    const row = el('div', 'tool-step')
+    row.dataset.messageId = item.id
+    row.append(icon('agent'), el('span', 'tool-label', item.text),
+      el('span', 'timeline-card-time', item.timestamp ? formatClockTime(item.timestamp) : '—'))
+    return row
+  }
   const isUser = item.kind === 'user'
   const card = el('article', isUser ? 'feed-user' : 'feed-assistant')
   card.dataset.messageId = item.id
   const head = el('div', 'message-head')
   const clock = el('span', 'timeline-card-time', item.timestamp > 0 ? formatClockTime(item.timestamp) : '—')
   if (item.timestamp > 0) bindTime(clock, now, at => formatRelativeTime(item.timestamp, at), 'title')
-  head.append(el('span', 'message-role', isUser ? '你' : '模型回复'), clock)
+  if (item.kind === 'summary' || (isUser && details.current?.request.child)) {
+    head.append(el('span', 'message-role', isUser ? '任务' : '结果摘要'))
+  }
+  head.append(clock)
   card.append(head)
 
   const rawText = item.text
@@ -450,6 +464,7 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
   const pane = el('section', 'detail-pane')
   pane.setAttribute('aria-label', '只读实况详情')
   const selected = graph.nodeById.get(state.selectedId!)!
+  const child = selected.child
   const detail = details.current?.detail
   const detailFailed = details.current?.failed
   const header = el('div', 'detail-header')
@@ -500,7 +515,7 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
   titleRow.append(title)
   const badge = el('span', `state-badge ${selected.state}`)
   badge.append(icon(selected.state))
-  badge.append(el('span', undefined, stateLabel(selected.state, selected.rawState)))
+  badge.append(el('span', undefined, selected.workspace?.historyOnly ? '历史工作区' : child ? childStateLabel(child.state) : stateLabel(selected.state, selected.rawState)))
   titleRow.append(badge)
   header.append(titleRow)
 
@@ -520,8 +535,8 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
     metaGrid.append(chip)
   }
 
-  const fullModel = detail?.modelName ?? selected.agent?.modelName ?? null
-  const effort = detail?.effort ?? selected.agent?.effort ?? null
+  const fullModel = detail?.modelName ?? (child ? child.model : selected.agent?.modelName) ?? null
+  const effort = detail?.effort ?? (child ? child.effort : selected.agent?.effort) ?? null
   const displayModel = shortModelName(fullModel)
   if (selected.engineLabel || displayModel) {
     const modelPart = displayModel ? (effort ? `${displayModel} (${effort})` : displayModel) : null
@@ -537,7 +552,15 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
   if (selected.hostBadge) {
     addChip('宿主', selected.hostBadge)
   }
-  if (selected.agent) {
+  if (child) {
+    if (child.startedAt) {
+      addChip('开始', formatClockTime(child.startedAt), true, new Date(child.startedAt).toLocaleString())
+      if (child.settledAt) addChip('耗时', formatDuration(child.settledAt - child.startedAt) ?? '—')
+      else if (child.state === 'working') addChip('已持续', at => formatDuration(at - child.startedAt) ?? '刚刚')
+    }
+    const tokens = formatTokens(child.tokens)
+    if (tokens) addChip('Token', tokens, true)
+  } else if (selected.agent) {
     const agent = selected.agent
     const started = agent.stateStartedAt
     if ((agent.state === 'working' || agent.state === 'attention') && started) {
@@ -554,7 +577,7 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
   } else if (selected.workspace) {
     const childAgents = graph.childrenById.get(selected.id) ?? []
     if (childAgents.length > 0) {
-      addChip('分身', String(childAgents.length), true)
+      addChip('agent', String(childAgents.length), true)
     }
     if (selected.workspace.terminalCount > 0) {
       addChip('终端', String(selected.workspace.terminalCount), true)
@@ -570,14 +593,14 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
     }
     const liveTotal = selected.counts.working + selected.counts.attention + selected.counts.done
     if (liveTotal > 0) {
-      addChip('活跃分身', String(liveTotal), true)
+      addChip('活跃 agent', String(liveTotal), true)
     }
   }
   if (metaGrid.childElementCount > 0) {
     header.append(metaGrid)
   }
 
-  if (selected.agent?.taskTitle) {
+  if (!child && selected.agent?.taskTitle) {
     const taskBox = el('div', 'task-banner')
     taskBox.title = selected.agent.taskTitle
     taskBox.append(
@@ -597,7 +620,16 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
   timelineScroll.setAttribute('aria-label', selected.agent ? '对话实况' : '下属节点与动态')
 
   if (selected.agent) {
-    const messages = detail?.items.filter(item => item.kind === 'user' || item.kind === 'assistant') ?? []
+    const messages = detail?.items ?? []
+    if (child && detail?.before !== undefined) {
+      const older = button('earlier', 'load-earlier', '加载更早的工作记录', () => {
+        state.autoScrollPinned = false
+        older.disabled = true
+        void details.refresh(false, true).finally(() => { older.disabled = false })
+      })
+      older.textContent = '查看更早记录'
+      timelineScroll.append(older)
+    }
     if (detailFailed) {
       const warning = el('div', 'warning-strip', detail ? '实况更新失败，保留上次内容。' : '暂时无法读取对话实况。')
       const retry = button('retry-detail', 'text-btn', '重新读取会话', () => void details.refresh())
@@ -607,7 +639,7 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
     }
     if (messages.length) {
       const feedMeta = el('div', 'feed-meta-row')
-      feedMeta.append(el('span', 'section-caption', `对话实况 · ${messages.length} 条`))
+      feedMeta.append(el('span', 'section-caption', `${child ? '工作历史' : '对话实况'} · ${messages.length} 条`))
       if (!state.detailOpen) feedMeta.append(el('span', 'read-only', '只读'))
       pane.append(feedMeta)
       for (const msg of messages) timelineScroll.append(renderMessageCard(msg, now))
@@ -620,15 +652,16 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
       timelineScroll.append(el('div', 'feed-loading', '正在读取会话实况…'))
     } else if (!detailFailed) {
       const waiting = selected.state === 'working' && details.current
-      const hint = selected.isHistoryOnly ? '这条历史会话没有保留本地对话正文。'
+      const hint = child && !waiting ? 'Orca 未保留这个 subagent 的可见回复或工具记录。'
+        : selected.isHistoryOnly ? '这条历史会话没有保留本地对话正文。'
         : waiting ? '有新回复时会自动显示在这里。' : '会话尚未产生消息，或本地没有可读取的对话记录。'
-      timelineScroll.append(emptyState(waiting ? '等待模型回复' : '暂无对话记录', hint))
+      timelineScroll.append(emptyState(waiting ? '等待回复' : '暂无对话记录', hint))
     }
   } else {
     const children = graph.childrenById.get(selected.id) ?? []
     if (children.length > 0) {
       const sectionTitle =
-        selected.kind === 'project' ? `下属工作区（${children.length}）` : `下属分身（${children.length}）`
+        selected.kind === 'project' ? `下属工作区（${children.length}）` : `下属 agent（${children.length}）`
       timelineScroll.append(el('div', 'section-caption', sectionTitle))
       const list = el('div', 'child-list')
       for (const child of children) {
@@ -665,7 +698,7 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
       }
     } else if (!children.length) {
       timelineScroll.append(emptyState(
-        selected.project ? '暂无工作区' : '暂无分身',
+        selected.project ? '暂无工作区' : '暂无 agent',
         selected.project ? '在此项目中创建工作区后，将在这里显示。' : '在此工作区开启会话后，将在这里显示。'
       ))
     }
@@ -715,16 +748,16 @@ function renderFooter(snapshot: TopologySnapshot | null, now: number): HTMLEleme
 
 function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
   const pane = el('section', 'topo-pane')
-  pane.setAttribute('aria-label', '项目与分身拓扑')
+  pane.setAttribute('aria-label', '项目与 agent 拓扑')
   if (!graph) {
     pane.append(state.error
-      ? emptyState('无法读取分身实况', state.error, '重新加载', () => void snapshots.refresh())
-      : emptyState('正在汇总工作区与分身状态…', '首次加载需要读取各工作区的会话信息。'))
+      ? emptyState('无法读取 agent 实况', state.error, '重新加载', () => void snapshots.refresh(true))
+      : emptyState('正在汇总工作区与 agent 状态…', '首次加载需要读取各工作区的会话信息。'))
   } else if (!graph.nodes.length) {
     if (state.filter !== 'all') {
-      pane.append(emptyState('没有匹配的分身', '当前状态下没有可显示的分身。', '清除筛选', () => {
+      pane.append(emptyState('没有匹配的 agent', '当前状态下没有可显示的 agent。', '清除筛选', () => {
         state.filter = 'all'
-        render({ reveal: true })
+        render({ reveal: true, follow: state.followFocus })
       }))
     } else if (state.activeOnly && state.snapshot?.projects.some(project => !project.hidden)) {
       pane.append(emptyState('暂无活跃工作区', '查看所有项目，或在 Orca 中开始会话。', '显示全部项目', () => {
@@ -732,11 +765,17 @@ function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
         render({ reveal: true })
       }))
     } else {
-      pane.append(emptyState('暂无项目', '在 Orca 中打开项目或文件夹后，工作区与分身会自动出现在这里。'))
+      pane.append(emptyState('暂无项目', '在 Orca 中打开项目或文件夹后，工作区与 agent 会自动出现在这里。'))
     }
   } else {
     if (graph.activeOnlyFallback) pane.append(el('div', 'notice', '暂无活跃工作区，已显示全部工作区'))
-    const { view, disconnect } = renderGraphView(graph, state.selectedId, now, id => selectNode(id, true))
+    const { view, disconnect } = renderGraphView(graph, state.selectedId, now, id => selectNode(id, true),
+      state.expandedGroups, (key, open, parent, selected) => {
+        if (open) state.expandedGroups.add(key)
+        else state.expandedGroups.delete(key)
+        if (!open && selected) state.selectedId = parent
+        render({ focusKey: key })
+      })
     disconnectGraph = disconnect
     pane.append(view)
   }
@@ -767,7 +806,8 @@ function render({ reveal, focusKey = activeKey(), sync, follow }: RenderOptions 
   }
   if (!state.selectedId || split.matches) state.detailOpen = false
   const agent = selectedAgent()
-  const changed = details.select(agent) || state.selectedId !== lastSelection
+  const child = graph?.nodeById.get(state.selectedId ?? '')?.child
+  const changed = details.select(agent, child) || state.selectedId !== lastSelection
   if (changed) {
     if (focusKey === lastSelection) focusKey = state.selectedId ?? undefined
     lastSelection = state.selectedId
@@ -811,17 +851,20 @@ function render({ reveal, focusKey = activeKey(), sync, follow }: RenderOptions 
   }
 }
 
+function focusChanged(snapshot: TopologySnapshot): boolean {
+  return snapshot.focusedAgentId !== state.snapshot?.focusedAgentId ||
+    snapshot.focusedWorkspaceId !== state.snapshot?.focusedWorkspaceId
+}
+
 function applyIncomingSnapshot(snapshot: TopologySnapshot | Error): void {
   if (snapshot instanceof Error) {
-    state.error = snapshot.message
+    state.error = '暂时无法读取拓扑，请稍后重试。'
     render()
     return
   }
-  const prev = state.snapshot
+  const follow = state.followFocus && focusChanged(snapshot)
   state.snapshot = snapshot
   state.error = null
-  const follow = state.followFocus && (snapshot.focusedAgentId !== prev?.focusedAgentId ||
-    snapshot.focusedWorkspaceId !== prev?.focusedWorkspaceId)
   render({ follow, reveal: follow, sync: true })
 }
 
@@ -841,10 +884,11 @@ function setupKeyboardNavigation(): void {
       state.autoScrollPinned = Boolean(selectedAgent()) && event.key === 'End'
       updateJumpButtonVisibility(scroll)
     } else if (event.key.toLowerCase() === 'r') {
-      void snapshots.refresh()
+      void snapshots.refresh(true)
     } else if (event.key.toLowerCase() === 'f') {
       jumpToFocusedSession()
     } else if (currentGraph && !state.detailOpen && !inDetail) {
+      if (event.key === 'Enter' && event.target instanceof HTMLButtonElement && !event.target.dataset.nodeId) return
       const node = event.target instanceof HTMLButtonElement ? event.target.dataset.nodeId : state.selectedId
       if (event.key === 'Enter' && node) {
         event.preventDefault()
@@ -880,15 +924,35 @@ function bootstrap(): void {
   render()
   void snapshots.refresh()
 
+  // A kept iframe can miss a push or outlive an idle-reaped worker.
+  // Probe only while visible; workspace and status events remain the main path.
+  let intersecting = true
+  function visible(): boolean {
+    return intersecting && !document.hidden && rootEl.getClientRects().length > 0
+  }
+  function reconcile(): void {
+    if (!visible()) return
+    void snapshots.reconcile(since => orca.plugin.request('topology.sync', { since }))
+  }
+  orca.plugin.on('topology.invalidated', reconcile)
+  new IntersectionObserver(([entry]) => {
+    const wasVisible = intersecting
+    intersecting = Boolean(entry?.isIntersecting)
+    if (!wasVisible && intersecting) reconcile()
+  }).observe(rootEl)
+  document.addEventListener('visibilitychange', reconcile)
+  window.addEventListener('pageshow', reconcile)
+  setInterval(reconcile, 1_500)
+
   setInterval(() => {
-    const agent = selectedAgent()
-    if (agent && (agent.state === 'working' || agent.state === 'attention')) {
+    const node = currentGraph?.nodeById.get(state.selectedId ?? '')
+    if (visible() && node?.agent && (node.state === 'working' || node.state === 'attention')) {
       void details.refresh()
     }
   }, 3_500)
   setInterval(() => {
-    if (state.snapshot && !hasActiveTextSelection()) refreshTimes(rootEl, Date.now())
-  }, 30_000)
+    if (visible() && state.snapshot && !hasActiveTextSelection()) refreshTimes(rootEl, Date.now())
+  }, 5_000)
 }
 
 bootstrap()

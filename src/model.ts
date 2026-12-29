@@ -1,6 +1,7 @@
 import type {
   AgentRecord,
   NodeKind,
+  SubagentRecord,
   ProjectRecord,
   RawAgentState,
   RawWorkspaceState,
@@ -28,7 +29,7 @@ export interface TopologyNode {
   id: string
   kind: NodeKind
   parentId: string | null
-  layer: 0 | 1 | 2
+  layer: 0 | 1 | 2 | 3
   title: string
   subtitle: string | null
   state: VisualState
@@ -49,6 +50,7 @@ export interface TopologyNode {
   project?: ProjectRecord
   workspace?: WorkspaceRecord
   agent?: AgentRecord
+  child?: SubagentRecord
 }
 
 export interface TopologyEdge {
@@ -62,7 +64,7 @@ export interface TopologyGraph {
   nodes: TopologyNode[]
   nodeById: Map<string, TopologyNode>
   childrenById: Map<string, TopologyNode[]>
-  columns: [TopologyNode[], TopologyNode[], TopologyNode[]]
+  columns: [TopologyNode[], TopologyNode[], TopologyNode[], TopologyNode[]]
   edges: TopologyEdge[]
   hiddenWorkspaceCount: number
   activeOnlyFallback: boolean
@@ -269,7 +271,8 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
   const filtering = options.filter !== 'all'
   const agentsByWorkspace = new Map<string, AgentRecord[]>()
   for (const agent of snapshot.agents) {
-    if (agent.isHistoryOnly && (!options.includeHistory || filtering)) continue
+    // A resumed chat may reach the history index before the live agent list.
+    if (agent.isHistoryOnly && (filtering || (!options.includeHistory && !agent.isFocusedSession && !agent.subagents?.some(childActive)))) continue
     if (filtering && agent.state !== options.filter) continue
     const list = agentsByWorkspace.get(agent.workspaceId)
     if (list) list.push(agent)
@@ -292,13 +295,15 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
     return ws.rawState !== 'inactive'
   }
 
-  let retainedWorkspaces = snapshot.workspaces
+  const candidates = snapshot.workspaces.filter(ws => !ws.historyOnly ||
+    (options.includeHistory && !filtering && agentsByWorkspace.has(ws.id)))
+  let retainedWorkspaces = candidates
   let hiddenWorkspaceCount = 0
   let activeOnlyFallback = false
-  if (options.activeOnly && snapshot.workspaces.length > 0) {
-    const activeList = snapshot.workspaces.filter(isWorkspaceActive)
+  if (options.activeOnly && candidates.length > 0) {
+    const activeList = candidates.filter(isWorkspaceActive)
     if (activeList.length > 0) {
-      hiddenWorkspaceCount = snapshot.workspaces.length - activeList.length
+      hiddenWorkspaceCount = candidates.length - activeList.length
       retainedWorkspaces = activeList
     } else {
       activeOnlyFallback = true
@@ -351,7 +356,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
     })
 
   const nodes: TopologyNode[] = []
-  const columns: TopologyGraph['columns'] = [[], [], []]
+  const columns: TopologyGraph['columns'] = [[], [], [], []]
   const edges: TopologyEdge[] = []
   const nodeById = new Map<string, TopologyNode>()
   const childrenById = new Map<string, TopologyNode[]>()
@@ -361,7 +366,8 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
     columns[node.layer].push(node)
     nodeById.set(node.id, node)
     if (node.parentId) {
-      edges.push({
+      // Child links use the time rail, not the project/workspace SVG layer.
+      if (!node.child) edges.push({
         fromId: node.parentId,
         toId: node.id,
         kind: node.layer === 1 ? 'project-workspace' : 'workspace-agent',
@@ -424,7 +430,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
           isFocusedSession: agent.isFocusedSession,
           unread: false,
           isHistoryOnly: agent.isHistoryOnly,
-          roleLabel: agent.isHistoryOnly ? '历史' : '分身',
+          roleLabel: agent.isHistoryOnly ? '历史' : 'agent',
           engineLabel: formatAgentKind(agent.agentKind),
           modelLabel: shortModelName(agent.modelName),
           branch: agent.branch ?? ws.branch,
@@ -455,13 +461,13 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
         layer: 1,
         title: ws.name,
         subtitle: wsSubtitle,
-        state: wsState,
+        state: ws.historyOnly ? 'history' : wsState,
         rawState: ws.rawState,
         focused: ws.focused,
         isFocusedSession: false,
         unread: ws.unread,
-        isHistoryOnly: false,
-        roleLabel: ws.kind === 'worktree' ? '工作树' : '文件夹',
+        isHistoryOnly: ws.historyOnly === true,
+        roleLabel: ws.historyOnly ? '历史工作区' : ws.kind === 'worktree' ? '工作树' : '文件夹',
         engineLabel: null,
         modelLabel: null,
         branch: ws.branch,
@@ -472,7 +478,20 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
         updatedAt: wsUpdatedAt,
         workspace: ws
       })
-      for (const agent of builtAgents) descendants.push(agent)
+      for (const parent of builtAgents) {
+        descendants.push(parent)
+        for (const child of parent.agent?.subagents ?? []) {
+          const state = child.state === 'working' ? 'working' :
+            child.state === 'completed' || child.state === 'idle' ? 'done' : 'attention'
+          descendants.push({
+            ...parent, kind: 'subagent', layer: 3, parentId: parent.id,
+            id: 'child:' + JSON.stringify([parent.id, parent.agent!.orcaSessionId, child.epoch, child.id]),
+            child, title: child.label, roleLabel: 'subagent', subtitle: null, state,
+            rawState: null, focused: false, isFocusedSession: false, isHistoryOnly: false,
+            modelLabel: shortModelName(child.model), updatedAt: child.settledAt ?? child.startedAt
+          })
+        }
+      }
     }
 
     const projectSummary = summarizeCounts(projectCounts)
@@ -510,6 +529,28 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
   return { nodes, nodeById, childrenById, columns, edges, hiddenWorkspaceCount, activeOnlyFallback }
 }
 
+export function childStateLabel(state: SubagentRecord['state']): string {
+  return { working: '运行中', blocked: '需处理', waiting: '等待中', completed: '已完成',
+    idle: '已空闲', failed: '失败', stopped: '已停止', unverifiable: '状态未知' }[state]
+}
+
+export function childActive(child: SubagentRecord): boolean {
+  return child.state === 'working' || child.state === 'blocked' || child.state === 'waiting'
+}
+
+// Only adjacent settled entries fold. A resumed task splits its old group.
+export function timelineGroups(children: TopologyNode[]): { live: boolean; nodes: TopologyNode[] }[] {
+  const groups: { live: boolean; nodes: TopologyNode[] }[] = []
+  for (const node of children) {
+    if (!node.child) continue
+    const live = childActive(node.child)
+    const prev = groups.at(-1)
+    if (!live && prev && !prev.live) prev.nodes.push(node)
+    else groups.push({ live, nodes: [node] })
+  }
+  return groups
+}
+
 export function resolveFocusSelection(
   graph: TopologyGraph,
   focusedWorkspaceId: string | null,
@@ -524,6 +565,8 @@ export function resolveFocusSelection(
   if (focusedWorkspaceId) {
     const wsNodeId = `workspace:${focusedWorkspaceId}`
     const wsAgents = (graph.childrenById.get(wsNodeId) ?? []).filter((node) => !node.isHistoryOnly)
+    // No reliable chat identity: don't mark a different busy chat as selected.
+    if (!focusedAgentId && wsAgents.length > 1 && graph.nodeById.has(wsNodeId)) return wsNodeId
     const attention = wsAgents.find((node) => node.state === 'attention')
     if (attention) return attention.id
     const working = wsAgents.find((node) => node.state === 'working')

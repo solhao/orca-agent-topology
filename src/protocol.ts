@@ -1,9 +1,24 @@
-// Shared read-only panel <-> worker contract for 分身实况 (Agent Topology).
+// Shared read-only panel <-> worker contract for agent 实况 (Agent Topology).
 
 export type VisualState = 'attention' | 'working' | 'done' | 'idle' | 'history'
 export type RawAgentState = 'working' | 'blocked' | 'waiting' | 'done'
 export type RawWorkspaceState = 'working' | 'permission' | 'done' | 'active' | 'inactive'
-export type NodeKind = 'project' | 'workspace' | 'agent'
+export type NodeKind = 'project' | 'workspace' | 'agent' | 'subagent'
+
+export interface SubagentRef {
+  id: string
+  epoch: string
+}
+
+export interface SubagentRecord extends SubagentRef {
+  label: string
+  state: 'working' | 'blocked' | 'waiting' | 'completed' | 'idle' | 'failed' | 'stopped' | 'unverifiable'
+  startedAt: number
+  settledAt: number | null
+  model: string | null
+  effort: string | null
+  tokens: number | null
+}
 
 export interface ProjectRecord {
   id: string
@@ -15,6 +30,7 @@ export interface ProjectRecord {
 }
 
 export interface WorkspaceRecord {
+  historyOnly?: boolean
   id: string
   projectId: string
   projectName: string
@@ -57,6 +73,7 @@ export interface AgentRecord {
   isHistoryOnly: boolean
   isFocusedSession: boolean
   firstSeenAt: number
+  subagents?: SubagentRecord[]
 }
 
 export interface TimelineEvent {
@@ -103,18 +120,22 @@ export interface TopologySnapshot {
 export interface SessionTimelineItem {
   id: string
   timestamp: number
-  kind: 'user' | 'assistant'
+  kind: 'user' | 'assistant' | 'tool' | 'summary'
+  ordinal?: number
   text: string
   truncated: boolean
 }
 
 export interface SessionDetailRequest {
+  child?: SubagentRef
+  before?: number
   agentId: string
   sessionId: string | null
   orcaSessionId: string | null
 }
 
 export interface SessionDetailResponse {
+  before?: number
   agentId: string
   sessionId: string | null
   orcaSessionId: string | null
@@ -128,10 +149,13 @@ declare module 'orca' {
   interface PluginRequests {
     /** Fetches the latest read-only project/workspace/agent topology and observed timeline. */
     'topology.snapshot': { output: TopologySnapshot }
+    /** Visible-panel reconciliation: null when the caller is already up to date. */
+    'topology.sync': { input: { since: number }; output: TopologySnapshot | null }
     /** Fetches visible user and assistant messages for one agent in the current snapshot. */
     'session.detail': { input: SessionDetailRequest; output: SessionDetailResponse }
   }
   interface PluginPanelEvents {
+    'topology.invalidated': Record<string, never>
     /** Pushed to open panels whenever workspaces or live agent states change. */
     'topology.updated': { snapshot: TopologySnapshot }
   }

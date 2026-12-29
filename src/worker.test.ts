@@ -35,14 +35,14 @@ function buildSampleHost() {
             name: 'demo-app',
             kind: 'git',
             hostId: 'local',
-            path: '/Users/dev/demo-app'
+            path: 'fixtures/demo-app'
           },
           {
             id: 'proj-chat',
             name: 'chat',
             kind: 'folder',
             hostId: 'local',
-            path: '/Users/dev/chat'
+            path: 'fixtures/chat'
           }
         ],
         truncated: false
@@ -55,7 +55,7 @@ function buildSampleHost() {
             name: 'fix-cache',
             project: 'demo-app',
             projectId: 'proj-demo',
-            path: '/Users/dev/orca/demo-app/fix-cache',
+            path: 'fixtures/trees/demo-app/fix-cache',
             branch: 'feat/cache',
             hostId: 'local',
             status: {
@@ -71,7 +71,7 @@ function buildSampleHost() {
             name: 'chat',
             project: 'chat',
             projectId: 'proj-chat',
-            path: '/Users/dev/chat',
+            path: 'fixtures/chat',
             branch: null,
             hostId: 'local',
             status: {
@@ -88,12 +88,12 @@ function buildSampleHost() {
         agents: [
           {
             terminalId: 'term-1',
-            title: '修复缓存击穿',
+            title: '示例任务 A',
             agent: 'codex',
             state: 'working',
             stateStartedAt: 1_700_000_000_000,
             sessionId: 'sess-1',
-            task: { title: '补回归测试并核对 QPS' }
+            task: { title: '验证示例结果' }
           }
         ]
       },
@@ -102,7 +102,7 @@ function buildSampleHost() {
           {
             sessionId: 'sess-1',
             agent: 'codex',
-            title: '修复缓存击穿',
+            title: '示例任务 A',
             workspaceId: 'ws-a',
             hostId: 'local',
             branch: 'feat/cache',
@@ -115,7 +115,7 @@ function buildSampleHost() {
           {
             sessionId: 'sess-old',
             agent: 'claude',
-            title: '历史排查记录',
+            title: '示例历史会话',
             workspaceId: 'ws-a',
             hostId: 'local',
             branch: 'main',
@@ -148,7 +148,7 @@ test('worker builds read-only topology snapshot with zero host refusals', async 
   assert.equal(liveAgent.agentKind, 'codex')
   assert.equal(liveAgent.messageCount, 12)
   assert.equal(liveAgent.totalTokens, 42_500)
-  assert.equal(liveAgent.taskTitle, '补回归测试并核对 QPS')
+  assert.equal(liveAgent.taskTitle, '验证示例结果')
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
@@ -165,7 +165,7 @@ test('worker records status transitions, computes duration, and persists timelin
     paneKey: 'pane-1',
     terminalId: 'term-1',
     sessionId: 'sess-1',
-    title: '修复缓存击穿',
+    title: '示例任务 A',
     state: 'working',
     receivedAt: 1_700_000_000_000
   })
@@ -175,7 +175,7 @@ test('worker records status transitions, computes duration, and persists timelin
     paneKey: 'pane-1',
     terminalId: 'term-1',
     sessionId: 'sess-1',
-    title: '修复缓存击穿',
+    title: '示例任务 A',
     state: 'waiting',
     receivedAt: 1_700_000_030_000
   })
@@ -204,7 +204,7 @@ test('topology graph preserves stable card ordering when agent state changes', (
     focusedWorkspaceId: 'ws-1',
     focusedAgentId: 'agent-second',
     projects: [
-      { id: 'p-1', name: 'alpha', kind: 'git', hostId: 'local', path: '/tmp/alpha', hidden: false }
+      { id: 'p-1', name: 'alpha', kind: 'git', hostId: 'local', path: 'fixtures/alpha', hidden: false }
     ],
     workspaces: [
       {
@@ -213,7 +213,7 @@ test('topology graph preserves stable card ordering when agent state changes', (
         projectName: 'alpha',
         kind: 'worktree',
         name: 'main',
-        path: '/tmp/alpha',
+        path: 'fixtures/alpha',
         branch: 'main',
         hostId: 'local',
         focused: true,
@@ -230,7 +230,7 @@ test('topology graph preserves stable card ordering when agent state changes', (
         projectId: 'p-1',
         title: 'First Agent',
         agentKind: 'codex',
-        modelName: 'acme/demo-model-pro',
+        modelName: 'example/demo-model-pro',
         effort: 'high',
         latestSummary: '已补完单测',
         terminalId: 't1',
@@ -258,7 +258,7 @@ test('topology graph preserves stable card ordering when agent state changes', (
         projectId: 'p-1',
         title: 'Second Agent',
         agentKind: 'claude',
-        modelName: 'claude-4.5-sonnet',
+        modelName: 'example-model',
         effort: null,
         latestSummary: '正在分析日志',
         terminalId: 't2',
@@ -363,8 +363,8 @@ test('topology graph preserves stable card ordering when agent state changes', (
   assert.equal(resolveFocusSelection(beforeGraph, 'ws-1', 'missing'), 'agent:agent-second')
 
   // Short model label.
-  assert.equal(shortModelName('acme/demo-model-pro'), 'demo-model-pro')
-  assert.equal(shortModelName('claude-4.5-sonnet'), 'claude-4.5-sonnet')
+  assert.equal(shortModelName('example/demo-model-pro'), 'demo-model-pro')
+  assert.equal(shortModelName('example-model'), 'example-model')
 })
 
 test('adjacent columns use a shared trunk, pointing at the centre of each child', () => {
@@ -516,7 +516,7 @@ test('a sessionless listing on a reused terminal does not expose the previous jo
 test('a remote agent cannot address a local journal even with an identical native id', async () => {
   const host = buildSampleHost()
   host.respond('workspace.list', { workspaces: [{
-    id: 'ws-a', name: 'remote', projectId: 'proj-demo', kind: 'worktree', path: '/tmp/demo',
+    id: 'ws-a', name: 'remote', projectId: 'proj-demo', kind: 'worktree', path: 'fixtures/demo',
     branch: 'main', hostId: 'ssh:example'
   }], truncated: false })
   const worker = await mountWorker(main, { host })
@@ -544,6 +544,7 @@ test('detail reads require the exact agent/session pair from the latest snapshot
   try {
     await assert.rejects(worker.request('session.detail', { ...query, sessionId: 'sess-old' }))
     await assert.rejects(worker.request('session.detail', { ...query, orcaSessionId: 'other' }))
+    await assert.rejects(worker.request('session.detail', { ...query, child: { id: 'unknown', epoch: 'current' } }))
   } finally {
     await worker.deactivate()
   }
@@ -576,7 +577,7 @@ test('empty workspaces do not count as matching agents in a state filter', async
 test('a focused workspace beyond the scan limit is read and the partial coverage is reported', async () => {
   const host = buildSampleHost()
   const workspaces = Array.from({ length: 50 }, (_, index) => ({
-    id: 'w' + index, name: 'w' + index, projectId: 'p', kind: 'worktree', path: '/tmp/w' + index,
+    id: 'w' + index, name: 'w' + index, projectId: 'p', kind: 'worktree', path: 'fixtures/w' + index,
     branch: 'main', hostId: 'local',
     status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: null }
   }))
@@ -616,7 +617,7 @@ test('an event during a slow scan schedules fresh data', async () => {
     const name = calls === 1 ? 'before' : 'after'
     started()
     await blocked
-    return { workspaces: [{ id: 'ws-a', kind: 'worktree', name, path: '/tmp/w', branch: 'main', hostId: 'local' }], truncated: false }
+    return { workspaces: [{ id: 'ws-a', kind: 'worktree', name, path: 'fixtures/w', branch: 'main', hostId: 'local' }], truncated: false }
   })
   const worker = await mountWorker(main, { host })
   const initial = worker.request('topology.snapshot')
@@ -693,7 +694,7 @@ test('a missed workspace scan does not revive observations in a deleted workspac
   host.respond('agents.list', { agents: [] })
   const worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', change)
-  await worker.emit('workspace.removed', { workspaceId: 'ws-a', kind: 'worktree', path: '/tmp/ws-a' })
+  await worker.emit('workspace.removed', { workspaceId: 'ws-a', kind: 'worktree', path: 'fixtures/ws-a' })
   const snapshot = await worker.request('topology.snapshot')
   await worker.deactivate()
   assert.ok(!snapshot.agents.some(a => a.sessionId === change.sessionId))
@@ -775,4 +776,150 @@ test('deactivation suppresses late publication of an already-started refresh', a
   await shutdown
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.equal(worker.posts.length, 0)
+})
+
+test('manual snapshots requested during a scan share a single post-click scan', async () => {
+  const host = buildSampleHost()
+  let start!: () => void
+  let release!: () => void
+  const started = new Promise<void>(resolve => { start = resolve })
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  let calls = 0
+  host.respond('agents.list', async () => {
+    const title = ++calls === 1 ? 'before' : 'after'
+    start()
+    await blocked
+    return { agents: [{ terminalId: 'term-1', sessionId: 'sess-1', title, agent: 'codex', state: 'working', stateStartedAt: 1 }] }
+  })
+  const worker = await mountWorker(main, { host })
+  const initial = worker.request('topology.snapshot')
+  await started
+  const one = worker.request('topology.snapshot')
+  const two = worker.request('topology.snapshot')
+  release()
+  assert.equal((await initial).agents[0]?.title, 'before')
+  const after = await one
+  assert.equal(after.agents[0]?.title, 'after')
+  assert.deepEqual(await two, after)
+  assert.equal(calls, 2)
+  assert.equal(await worker.request('topology.sync', { since: after.generatedAt }), null)
+  assert.deepEqual(await worker.request('topology.sync', { since: 0 }), after)
+  assert.equal(calls, 2)
+  await worker.deactivate()
+})
+
+test('same-workspace switches bypass history, and a slow scan rechecks focus before commit', async () => {
+  const host = buildSampleHost()
+  let active = 'sess-1'
+  let scans = 0
+  let duringScan = false
+  host.respond('agents.list', () => {
+    scans++
+    if (duringScan) active = 'sess-1'
+    return { agents: ['sess-1', 'second'].map(sessionId => ({
+      terminalId: null, sessionId, title: 'Duplicate', state: 'done' as const, agent: 'codex', stateStartedAt: 1
+    })) }
+  })
+  const worker = await mountWorker({
+    ...main,
+    default: orca => main.activateWithFocus(orca, async () => ({
+      worktreeId: 'ws-a', activeTabId: active, orcaSessionId: null, nativeSessionId: active,
+      terminalId: null, tabLabel: 'Duplicate'
+    }))
+  }, { host })
+  const initial = await worker.request('topology.snapshot')
+  active = 'second'
+  const current = await worker.request('topology.sync', { since: initial.generatedAt })
+  assert.equal(current?.agents.find(a => a.isFocusedSession)?.sessionId, 'second')
+  assert.equal(scans, 1)
+  duringScan = true
+  const after = await worker.request('topology.snapshot')
+  assert.equal(after.focusedAgentId, initial.focusedAgentId)
+  assert.equal(after.agents.filter(a => a.isFocusedSession).length, 1)
+  assert.ok(after.generatedAt > current!.generatedAt)
+  await worker.deactivate()
+})
+
+test('an open local chat missing from live listings is not hidden as history', async () => {
+  const worker = await mountWorker({
+    ...main,
+    default: orca => main.activateWithFocus(orca, async () => ({
+      worktreeId: 'ws-a', activeTabId: 'tab', orcaSessionId: 'orca-old', nativeSessionId: 'sess-old',
+      terminalId: null, tabLabel: 'Resumed', chat: { provider: 'codex', state: 'done', at: 121 }
+    }))
+  }, { host: buildSampleHost() })
+  const snapshot = await worker.request('topology.snapshot')
+  const matches = snapshot.agents.filter(a => a.sessionId === 'sess-old')
+  assert.equal(matches.length, 1)
+  assert.equal(matches[0]?.isLive, true)
+  assert.equal(snapshot.focusedAgentId, matches[0]?.id)
+  const graph = buildTopologyGraph(snapshot, { filter: 'all', activeOnly: true, includeHistory: false })
+  assert.ok(graph.nodeById.has('agent:' + snapshot.focusedAgentId))
+  await worker.deactivate()
+})
+
+test('a stale orphan event expires even when another terminal remains open', async () => {
+  const worker = await mountWorker(main, { host: buildSampleHost() })
+  await worker.emit('agent.status.changed', { ...change, receivedAt: Date.now() - 10_000 })
+  const snapshot = await worker.request('topology.snapshot')
+  assert.equal(snapshot.agents.some(a => a.sessionId === change.sessionId), false)
+  assert.equal(snapshot.timeline.length, 1)
+  await worker.deactivate()
+})
+
+test('a live workspace change wins over a previous workspace still in profile storage', async () => {
+  const worker = await mountWorker({
+    ...main,
+    default: orca => main.activateWithFocus(orca, async () => ({
+      worktreeId: 'ws-b', activeTabId: 'old', orcaSessionId: 'old', nativeSessionId: 'sess-old',
+      terminalId: null, tabLabel: 'Old chat'
+    }))
+  }, { host: buildSampleHost() })
+  const snapshot = await worker.request('topology.snapshot')
+  assert.equal(snapshot.focusedWorkspaceId, 'ws-a')
+  assert.equal(snapshot.focusedAgentId, null)
+  await worker.deactivate()
+})
+
+test('large pushes signal the panel to retrieve the latest complete snapshot', async () => {
+  const host = buildSampleHost()
+  host.respond('storage.get', { value: Array.from({ length: 240 }, (_, i) => ({
+    id: String(i), agentId: 'a', timestamp: i, agentTitle: '图'.repeat(285), rawState: 'done'
+  })) })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('workspace.changed', { context: null })
+  await new Promise(resolve => setTimeout(resolve, 240))
+  assert.equal(worker.posts.at(-1)?.event, 'topology.invalidated')
+  const snapshot = await worker.request('topology.sync', { since: 0 })
+  assert.equal(snapshot?.timeline.length, 240)
+  await worker.deactivate()
+})
+
+test('an inactive workspace with an open chat is scanned even with no terminal or history', async () => {
+  const host = buildSampleHost()
+  host.respond('agents.list', ({ workspaceId }: { workspaceId?: string }) => ({ agents: workspaceId === 'ws-b' ? [{
+    title: 'Open', agent: 'codex', terminalId: null, sessionId: 'open', state: 'done', stateStartedAt: 2
+  }] : [] }))
+  const worker = await mountWorker({
+    ...main,
+    default: orca => main.activateWithFocus(orca, async () => null, async () => ['ws-a', 'ws-b'])
+  }, { host })
+  const snapshot = await worker.request('topology.snapshot')
+  assert.equal(snapshot.agents.find(a => a.sessionId === 'open')?.workspaceId, 'ws-b')
+  assert.equal(host.callsOf('agents.list').length, 2)
+  await worker.deactivate()
+})
+
+test('worker diagnostics use public codes, never raw host messages or unknown codes', async () => {
+  const host = buildSampleHost()
+  const fail = () => { throw Object.assign(new Error('example detail'), { code: 'sample_private_value' }) }
+  host.respond('storage.get', fail)
+  host.respond('project.list', fail)
+  const worker = await mountWorker(main, { host })
+  const snapshot = await worker.request('topology.snapshot')
+  await worker.deactivate()
+  const diagnostics = [...worker.logs, ...snapshot.warnings].join(' ')
+  assert.ok(diagnostics.includes('action_failed'))
+  assert.ok(!diagnostics.includes('sample_private_value'))
+  assert.ok(!diagnostics.includes('example detail'))
 })

@@ -10,52 +10,87 @@ import type {
 export function createSnapshotFeed(
   read: () => Promise<TopologySnapshot>,
   apply: (change: TopologySnapshot | Error) => void,
-  paused: () => boolean,
+  paused: (change: TopologySnapshot | Error) => boolean,
   setBusy: (busy: boolean) => void
 ) {
   let loading = false
-  let latest = -Infinity
+  let queued = false
+  let syncing = false
+  let latest = 0
   let revision = 0
   let pending: TopologySnapshot | Error | null = null
 
-  function flush(): boolean {
-    if (!pending || paused()) return false
+  function flush(force = false): boolean {
+    if (!pending || (!force && paused(pending))) return false
     const change = pending
     pending = null
     apply(change)
     return true
   }
 
-  function push(snapshot: TopologySnapshot): void {
+  function push(snapshot: TopologySnapshot, force = false): void {
     if (snapshot.generatedAt < latest) return
     latest = snapshot.generatedAt
     revision++
     pending = snapshot
-    flush()
+    flush(force)
   }
 
-  async function refresh(): Promise<void> {
-    if (loading) return
+  async function refresh(force = false): Promise<void> {
+    if (loading) {
+      queued ||= force
+      return
+    }
     loading = true
     setBusy(true)
-    const started = revision
-    let next: TopologySnapshot
     try {
-      next = await read()
-    } catch (error) {
-      if (started === revision && !pending) {
-        pending = error instanceof Error ? error : new Error(String(error))
-        flush()
-      }
-      return
+      do {
+        queued = false
+        const started = revision
+        let next: TopologySnapshot | Error
+        try {
+          next = await read()
+        } catch (error) {
+          next = error instanceof Error ? error : new Error(String(error))
+        }
+        if (queued) {
+          force = true
+          continue
+        }
+        if (next instanceof Error) {
+          if (started === revision && !pending) pending = next
+          flush(force)
+        } else if (started === revision || next.generatedAt > latest) {
+          push(next, force)
+        } else if (force) {
+          flush(true)
+        }
+      } while (queued)
     } finally {
       loading = false
       setBusy(false)
     }
-    if (started === revision || next.generatedAt > latest) push(next)
   }
 
-  return { push, refresh, flush }
+  // A slow background sync must never consume the next explicit refresh.
+  async function reconcile(sync: (since: number) => Promise<TopologySnapshot | null>): Promise<void> {
+    if (syncing || loading) return
+    syncing = true
+    const started = revision
+    try {
+      const next = await sync(latest)
+      if (next && next.generatedAt > latest) push(next)
+    } catch (error) {
+      if (started === revision && !loading && !pending) {
+        pending = error instanceof Error ? error : new Error(String(error))
+        flush()
+      }
+    } finally {
+      syncing = false
+    }
+  }
+
+  return { push, refresh, reconcile, flush }
 }
 
 interface Session {
@@ -64,10 +99,12 @@ interface Session {
   failed: boolean
   loading: boolean
   queued: boolean
+  older: boolean
+  pages: number
 }
 
 function sameContent(a: SessionDetailResponse | null, b: SessionDetailResponse): boolean {
-  return a !== null && a.modelName === b.modelName && a.effort === b.effort &&
+  return a !== null && a.before === b.before && a.modelName === b.modelName && a.effort === b.effort &&
     a.items.length === b.items.length && a.items.every((item, i) => {
       const other = b.items[i]!
       return item.id === other.id && item.timestamp === other.timestamp &&
@@ -82,7 +119,7 @@ export function createDetailFeed(
 ) {
   let current: Session | null = null
 
-  function select(agent: Pick<AgentRecord, 'id' | 'sessionId' | 'orcaSessionId'> | null): boolean {
+  function select(agent: Pick<AgentRecord, 'id' | 'sessionId' | 'orcaSessionId'> | null, child?: SessionDetailRequest['child']): boolean {
     if (!agent || (!agent.sessionId && !agent.orcaSessionId)) {
       const changed = current !== null
       current = null
@@ -90,30 +127,37 @@ export function createDetailFeed(
     }
     const { id: agentId, sessionId, orcaSessionId } = agent
     const prev = current?.request
-    if (prev && prev.agentId === agentId && prev.sessionId === sessionId && prev.orcaSessionId === orcaSessionId) {
+    if (prev && prev.agentId === agentId && prev.sessionId === sessionId && prev.orcaSessionId === orcaSessionId &&
+        prev.child?.id === child?.id && prev.child?.epoch === child?.epoch) {
       return false
     }
     current = {
-      request: { agentId, sessionId, orcaSessionId },
+      request: { agentId, sessionId, orcaSessionId, ...(child ? { child: { id: child.id, epoch: child.epoch } } : {}) },
+      older: false, pages: 1,
       detail: null, failed: false, loading: false, queued: false
     }
     return true
   }
 
-  async function refresh(force = false): Promise<void> {
+  async function refresh(force = false, older = false): Promise<void> {
     const session = current
     if (!session || !visible()) return
+    if (older && session.detail?.before === undefined) return
+    session.older ||= older
     if (session.loading) {
-      session.queued ||= force
+      session.queued ||= force || older
       return
     }
     session.loading = true
     try {
       do {
         session.queued = false
+        const previous = session.detail
+        const before = session.older ? previous?.before : undefined
+        session.older = false
         let next: SessionDetailResponse
         try {
-          next = await read(session.request)
+          next = await read(before === undefined ? session.request : { ...session.request, before })
         } catch {
           if (session !== current) return
           if (!session.failed) {
@@ -125,6 +169,20 @@ export function createDetailFeed(
         // Object identity also rejects the first A after A → B → A. Pushes
         // for the same selection never invalidate a successful in-flight read.
         if (session !== current) return
+        if (previous && before !== undefined) {
+          next = { ...next, items: [...next.items, ...previous.items] }
+          session.pages++
+        } else if (previous && session.pages > 1 && session.request.child) {
+          // Keep earlier pages when the live tail overlaps. Never bridge a gap
+          // or retain messages from a rewound journal without overlap.
+          const first = next.items[0]
+          const overlap = first ? previous.items.findIndex(item => item.id === first.id) : -1
+          if (overlap >= 0) {
+            next = { ...next, before: previous.before, items: [...previous.items.slice(0, overlap), ...next.items] }
+          } else {
+            session.pages = 1
+          }
+        }
         if (!session.failed && sameContent(session.detail, next)) continue
         session.detail = next
         session.failed = false

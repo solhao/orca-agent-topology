@@ -492,18 +492,29 @@ button:disabled { cursor: default; color: var(--muted); }
   font-size: 11.5px;
 }
 .timeline-card-time { flex: none; }
-.timeline-scroll .feed-user {
-  align-self: flex-end;
+.timeline-scroll :is(.feed-user, .feed-assistant) {
   display: flex;
   flex-direction: column;
   gap: 5px;
   width: fit-content;
   max-width: min(91%, 68ch);
   padding: 9px 12px;
-  background: var(--hover);
+}
+.timeline-scroll .feed-user {
+  align-self: flex-end;
+  background: light-dark(
+    color-mix(in srgb, var(--hover), white 50%),
+    color-mix(in srgb, var(--hover), white 7%)
+  );
   border-radius: 12px 12px 4px 12px;
 }
-.feed-assistant { display: flex; flex-direction: column; gap: 6px; }
+.timeline-scroll .feed-assistant {
+  align-self: flex-start;
+  background: var(--hover);
+  border-radius: 12px 12px 12px 4px;
+}
+.feed-user .message-head > :only-child { margin-left: auto; }
+.message-head .timeline-card-time { font-size: 10.5px; }
 .message-role { font-weight: 600; color: var(--ink); }
 .feed-prose { font-size: 13px; line-height: 1.68; white-space: pre-wrap; }
 .prose-heading { font-size: 14px; font-weight: 650; }
@@ -580,4 +591,106 @@ kbd {
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+
+/* A time rail belongs to its parent, never a separate project-level count. */
+.agent-branch { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.agent-group { grid-template-columns: minmax(0, 1fr); align-content: center; }
+.child-rail {
+  --rail: var(--outline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 0 2px 12px;
+  margin-left: 7px;
+  position: relative;
+}
+.child-rail.linked { --rail: var(--green); }
+.child-rail::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 14px;
+  left: 0;
+  width: 1px;
+  background: var(--rail);
+}
+.child-rail > button::before {
+  content: '';
+  position: absolute;
+  left: -12px;
+  top: 13px;
+  width: 11px;
+  height: 1px;
+  background: var(--rail);
+}
+.child-rail > button:last-child::after {
+  content: '';
+  position: absolute;
+  left: -13px;
+  top: 14px;
+  bottom: 0;
+  width: 2px;
+  background: var(--canvas);
+}
+.child-rail .topo-node[data-kind='subagent'] {
+  position: relative;
+  inset: auto;
+  align-self: stretch;
+  padding: 6px 8px;
+  gap: 2px;
+  border-radius: 7px;
+}
+.child-rail .node-title { font-size: 12px; }
+.child-rail .node-state { font-size: 11px; gap: 4px; flex-wrap: wrap; }
+.child-rail .node-meta, .child-elapsed { color: var(--muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; }
+.child-rail .child-elapsed { margin-left: auto; }
+.child-fold {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 5px 6px;
+  gap: 3px;
+  border: 1px dashed var(--outline);
+  background: var(--card);
+  color: var(--muted);
+  text-align: left;
+  font-size: 11.5px;
+}
+.child-fold .icon { width: 12px; height: 12px; }
+.child-error { color: var(--attention); font-weight: 600; margin-left: auto; }
+.tool-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.tool-step + .tool-step { margin-top: -9px; }
+.tool-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.load-earlier { padding-block: 5px; color: var(--green-ink); }
+@container graph (max-width: 659px) {
+  .with-children .graph-heading:nth-child(4) { display: none; }
+}
+@container graph (min-width: 660px) {
+  .with-children {
+    --tracks: minmax(0, .85fr) minmax(0, .95fr) minmax(0, 1.14fr) minmax(0, 1.25fr);
+    --gap: clamp(24px, 4cqw, 40px);
+  }
+  .with-children .agent-group, .with-children .agent-branch {
+    grid-template-columns: subgrid;
+    grid-column: 2 / -1;
+    column-gap: var(--gap);
+  }
+  .with-children .agent-branch { grid-column: 1 / -1; }
+  .with-children .agent-branch > .topo-node {
+    position: sticky;
+    top: 12px;
+    bottom: 12px;
+  }
+  .child-rail { padding: 0; margin: 0; justify-content: center; }
+  .child-rail::before, .child-rail > button::before, .child-rail > button:last-child::after { display: none; }
+  .child-rail .topo-node[data-kind='subagent'] { padding: 8px 10px; }
 }

@@ -1,7 +1,8 @@
 import type { HostResult, PluginEvents } from 'orca/host'
+import type { HistoryParent } from './subagents.ts'
 import type { LocalFocusInfo } from './local-focus.ts'
-import { formatAgentKind, normalizeAgentState } from './model.ts'
-import type { AgentRecord, TimelineEvent, WorkspaceRecord } from './protocol.ts'
+import { formatAgentKind, normalizeAgentState, pathBasename } from './model.ts'
+import type { AgentRecord, ProjectRecord, TimelineEvent, WorkspaceRecord } from './protocol.ts'
 
 export type ListedAgent = HostResult<'agents.list'>['agents'][number]
 export type SessionEntry = HostResult<'agent.listSessions'>['sessions'][number]
@@ -12,6 +13,7 @@ interface Sources {
   item?: ListedAgent
   observation?: Observation
   session?: SessionEntry
+  parent?: HistoryParent
   index?: number
   sharedTerminal?: boolean
 }
@@ -101,7 +103,7 @@ export class AgentDirectory {
       id: `evt-${timestamp}-${++this.sequence}`,
       timestamp,
       agentId: id,
-      agentTitle: change.title?.trim() || cached?.title || previous?.agentTitle || 'Agent 分身',
+      agentTitle: change.title?.trim() || cached?.title || previous?.agentTitle || 'agent',
       agentKind: cached?.agentKind ?? previous?.agentKind ?? null,
       workspaceId,
       projectId: workspaceId ? projects.get(workspaceId) ?? null : null,
@@ -125,7 +127,8 @@ export class AgentDirectory {
     workspaces: readonly WorkspaceRecord[],
     listed: ReadonlyMap<string, ListedAgent[]>,
     sessions: readonly SessionEntry[],
-    generatedAt: number
+    generatedAt: number,
+    parents: readonly HistoryParent[] = []
   ): AgentRecord[] {
     const byWorkspace = new Map(workspaces.map(ws => [ws.id, ws]))
     const history = new Map(sessions.map(session => [session.sessionId, session]))
@@ -153,20 +156,21 @@ export class AgentDirectory {
 
     const add = (ws: WorkspaceRecord, sources: Sources) => {
       const { item, observation: obs, session: entry, index, sharedTerminal } = sources
-      const sessionId = item?.sessionId ?? obs?.sessionId ?? entry?.sessionId ?? null
+      const parent = sources.parent
+      const sessionId = item?.sessionId ?? obs?.sessionId ?? entry?.sessionId ?? parent?.nativeSessionId ?? parent?.orcaSessionId ?? null
       const terminalId = item?.terminalId ?? obs?.terminalId ?? null
       const paneKey = obs?.paneKey ?? null
       const id = agentId(ws.id, sessionId, sharedTerminal ? null : terminalId, paneKey, index)
       if (agents.has(id)) return
-      const candidate = entry ?? (sessionId ? history.get(sessionId) : undefined)
+      const candidate = entry ?? (!parent && sessionId ? history.get(sessionId) : undefined)
       const session = candidate && (!candidate.workspaceId || ws.id === candidate.workspaceId) ? candidate : null
-      const agentKind = item?.agent ?? session?.agent ?? obs?.agentKind ?? null
+      const agentKind = item?.agent ?? session?.agent ?? obs?.agentKind ?? parent?.provider ?? null
       const isLive = Boolean(item || obs || session?.running)
       const newerEvent = obs && (!item || obs.stateStartedAt >= item.stateStartedAt) ? obs : null
       const rawState = newerEvent?.rawState ?? item?.state ?? null
       const stateStartedAt = newerEvent?.stateStartedAt ?? item?.stateStartedAt ??
         (isLive ? session?.updatedAt ?? null : null)
-      const firstSeenAt = this.firstSeen.get(id) ?? session?.createdAt ?? stateStartedAt ?? session?.updatedAt ?? generatedAt
+      const firstSeenAt = this.firstSeen.get(id) ?? session?.createdAt ?? parent?.createdAt ?? parent?.updatedAt ?? stateStartedAt ?? session?.updatedAt ?? generatedAt
       this.firstSeen.set(id, firstSeenAt)
       const fallbackState = ws.rawState === 'permission' ? 'attention' : ws.rawState === 'working' ? 'working' : 'done'
       agents.set(id, {
@@ -179,18 +183,18 @@ export class AgentDirectory {
         agentKind,
         firstSeenAt,
         title: item?.title?.trim() || item?.task?.title?.trim() || session?.title.trim() ||
-          obs?.agentTitle || formatAgentKind(agentKind) || 'Agent 分身',
+          obs?.agentTitle || parent?.title || formatAgentKind(agentKind) || 'agent',
         modelName: null,
         effort: null,
         latestSummary: null,
-        orcaSessionId: null,
+        orcaSessionId: parent?.orcaSessionId ?? null,
         branch: session?.branch ?? ws.branch,
         state: rawState ? normalizeAgentState(rawState) : isLive ? fallbackState : 'history',
         rawState,
         outcome: newerEvent?.outcome ?? null,
         stateStartedAt,
-        updatedAt: Math.max(stateStartedAt ?? 0, session?.updatedAt ?? 0, obs?.timestamp ?? 0) || null,
-        createdAt: session?.createdAt ?? null,
+        updatedAt: Math.max(stateStartedAt ?? 0, session?.updatedAt ?? parent?.updatedAt ?? 0, obs?.timestamp ?? 0) || null,
+        createdAt: session?.createdAt ?? parent?.createdAt ?? null,
         taskTitle: item?.task?.title ?? null,
         messageCount: session?.messageCount ?? null,
         totalTokens: session?.totalTokens ?? null,
@@ -236,8 +240,11 @@ export class AgentDirectory {
       // An event can lead a scan. Keep that evidence until a newer, conclusive
       // scan shows the terminal closed, reused, or the session moved to history.
       const replaced = scanned && obs.terminalId && scanned.some(item => item.terminalId === obs.terminalId)
-      const noTerminals = ws && scanned && !ws.terminalCount && !session?.running && obs.timestamp < generatedAt
-      if (replaced || closed(obs) || noTerminals || (!obs.workspaceId && !obs.sessionId)) {
+      // Other terminals in this workspace do not keep a vanished pane alive.
+      // Allow a short lead for events, never expire on a failed or capped scan.
+      const gone = ws && scanned && scanned.length < 50 && !session?.running &&
+        generatedAt - obs.timestamp > (ws.terminalCount ? 5_000 : 0)
+      if (replaced || closed(obs) || gone || (!obs.workspaceId && !obs.sessionId)) {
         this.observations.delete(key)
         continue
       }
@@ -257,11 +264,76 @@ export class AgentDirectory {
       }
       add(ws, { session })
     }
+    // Retain exact Orca IDs, not a best guess based on a title or shared terminal.
+    const known = new Set([...agents.values()].filter(a => !hostIsRemote(byWorkspace.get(a.workspaceId)!)).map(a => a.sessionId))
+    for (const parent of parents) {
+      if (known.has(parent.orcaSessionId) || (parent.nativeSessionId && known.has(parent.nativeSessionId))) continue
+      const ws = historyWorkspace(workspaces, parent.worktreeId)
+      if (!ws) continue
+      const sessionId = parent.nativeSessionId ?? parent.orcaSessionId
+      add(ws, { parent })
+      known.add(sessionId)
+    }
     const tracked = new Set(agents.keys())
     for (const obs of this.observations.values()) tracked.add(obs.agentId)
     for (const id of this.firstSeen.keys()) if (!tracked.has(id)) this.firstSeen.delete(id)
     return [...agents.values()]
   }
+}
+
+function hostIsRemote(ws: WorkspaceRecord): boolean {
+  return ws.hostId !== null && ws.hostId !== 'local'
+}
+
+export function localWorkspaceFor(workspaces: readonly WorkspaceRecord[], worktreeId: string | null | undefined) {
+  if (!worktreeId) return null
+  const id = worktreeId.replace(/^(id:|worktree:)/, '')
+  const local = workspaces.filter(ws => !ws.historyOnly && !hostIsRemote(ws))
+  const exact = local.find(ws => ws.id.replace(/^(id:|worktree:)/, '') === id)
+  if (exact) return exact
+  const paths = local.filter(ws => ws.path && id.endsWith(`::${ws.path}`))
+  return paths.length === 1 ? paths[0]! : null
+}
+
+function historyWorkspace(workspaces: readonly WorkspaceRecord[], id: string) {
+  const match = localWorkspaceFor(workspaces, id)
+  const separator = id.indexOf('::')
+  if (match && (separator < 0 || match.projectId === id.slice(0, separator))) return match
+  return workspaces.find(ws => ws.historyOnly && ws.id === 'history:' + id)
+}
+
+// A deleted worktree can still own local history. Never attach it to a
+// different checkout with the same name, or recreate anything on disk.
+export function historicalWorkspaces(
+  projects: readonly ProjectRecord[], workspaces: readonly WorkspaceRecord[], parents: readonly HistoryParent[]
+): WorkspaceRecord[] {
+  const archived = new Map<string, WorkspaceRecord>()
+  for (const { worktreeId, updatedAt } of parents) {
+    const separator = worktreeId.indexOf('::')
+    if (separator < 1 || archived.has(worktreeId) || historyWorkspace(workspaces, worktreeId)) continue
+    const project = projects.find(p => p.id === worktreeId.slice(0, separator))
+    const path = worktreeId.slice(separator + 2)
+    if (!path || !project || project.hidden || (project.hostId && project.hostId !== 'local')) continue
+    archived.set(worktreeId, {
+      id: 'history:' + worktreeId, projectId: project.id, projectName: project.name,
+      kind: 'worktree', name: pathBasename(path), path, branch: null, hostId: 'local',
+      focused: false, historyOnly: true, rawState: 'inactive', unread: false, terminalCount: 0,
+      lastActivityAt: updatedAt
+    })
+  }
+  return [...archived.values()]
+}
+
+// Structured chats may not yet be listed, or only appear as non-running history.
+// Only the active tab with a verified local turn can fill that gap.
+export function includeActiveChat(items: ListedAgent[], focus: LocalFocusInfo): void {
+  const { chat, orcaSessionId, nativeSessionId } = focus
+  if (!chat || !orcaSessionId || items.some(item => !item.sessionId ||
+      item.sessionId === nativeSessionId || item.sessionId === orcaSessionId)) return
+  items.push({
+    sessionId: nativeSessionId ?? orcaSessionId, agent: chat.provider, title: focus.tabLabel,
+    state: chat.state, stateStartedAt: chat.at, terminalId: null
+  })
 }
 
 export function matchFocus(agents: readonly AgentRecord[], workspaceId: string, focus: LocalFocusInfo): AgentRecord | null {

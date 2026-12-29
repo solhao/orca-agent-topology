@@ -2,14 +2,18 @@ import type { Disposable, HostCallError, JsonValue, OrcaWorkerApi } from 'orca/w
 import {
   focusSignature,
   readLocalActiveFocus,
+  readLocalChatWorktrees,
   readSessionDetail,
   readSessionMetaMap,
   watchLocalFocus,
-  type LocalFocusInfo
+  watchJournal,
+  withJournal
 } from './local-focus.ts'
-import { AgentDirectory, matchFocus, type ListedAgent, type SessionEntry } from './agents.ts'
+import { historyParents, SubagentIndex } from './subagents.ts'
+import { AgentDirectory, historicalWorkspaces, includeActiveChat, localWorkspaceFor, matchFocus, type ListedAgent, type SessionEntry } from './agents.ts'
 import { normalizeAgentState, pathBasename } from './model.ts'
 import type {
+  AgentRecord,
   ProjectRecord,
   RawWorkspaceState,
   SnapshotCounts,
@@ -29,9 +33,14 @@ function isHostError(error: unknown): error is HostCallError {
   return typeof error === 'object' && error !== null && 'code' in error
 }
 
+// Never forward arbitrary host errors, paths or request contents to plugin logs.
+const publicErrorCodes = new Set([
+  'invalid_request', 'invalid_params', 'unknown_method', 'capability_denied', 'consent_required',
+  'not_permitted', 'rate_limited', 'unavailable', 'action_failed', 'cancelled', 'timeout', 'conflict', 'too_large'
+])
+
 function errorCodeOf(error: unknown): string {
-  if (isHostError(error) && typeof error.code === 'string') return error.code
-  return 'action_failed'
+  return isHostError(error) && publicErrorCodes.has(error.code) ? error.code : 'action_failed'
 }
 
 function sanitizeStoredTimeline(raw: JsonValue | null): TimelineEvent[] {
@@ -53,7 +62,7 @@ function sanitizeStoredTimeline(raw: JsonValue | null): TimelineEvent[] {
       id: record.id,
       timestamp: record.timestamp,
       agentId: record.agentId,
-      agentTitle: typeof record.agentTitle === 'string' ? record.agentTitle : 'Agent',
+      agentTitle: typeof record.agentTitle === 'string' ? record.agentTitle : 'agent',
       agentKind: typeof record.agentKind === 'string' ? record.agentKind : null,
       workspaceId: typeof record.workspaceId === 'string' ? record.workspaceId : null,
       projectId: typeof record.projectId === 'string' ? record.projectId : null,
@@ -89,8 +98,18 @@ async function forEachConcurrent<T>(
 }
 
 export default function activate(orca: OrcaWorkerApi) {
+  return activateWithFocus(orca, readLocalActiveFocus)
+}
+
+export function activateWithFocus(
+  orca: OrcaWorkerApi,
+  readFocus: typeof readLocalActiveFocus,
+  readChatWorktrees = readLocalChatWorktrees
+) {
   const disposables: Disposable[] = []
   const directory = new AgentDirectory()
+  const childIndex = new SubagentIndex()
+  let journalTimer: ReturnType<typeof setTimeout> | null = null
   const workspaceToProject = new Map<string, string>()
   let timeline: TimelineEvent[] = []
   let persistTimer: ReturnType<typeof setTimeout> | null = null
@@ -103,6 +122,73 @@ export default function activate(orca: OrcaWorkerApi) {
   let disposed = false
   let saving = Promise.resolve()
   let lastFocusSig = ''
+  let latest: TopologySnapshot | null = null
+  let lastScanAt = 0
+
+  function nextTimestamp(): number {
+    return Math.max(Date.now(), (latest?.generatedAt ?? 0) + 1)
+  }
+
+  function broadcast(snapshot: TopologySnapshot): void {
+    if (disposed) return
+    // Posts have a 256 KiB limit (requests allow 1 MiB). A large timeline
+    // must not silently drop updates: send an invalidation and let sync pull it.
+    const payload = { snapshot }
+    if (new TextEncoder().encode(JSON.stringify(payload)).length > 250_000) {
+      orca.panels.post('topology.invalidated', {})
+    } else {
+      orca.panels.post('topology.updated', payload)
+    }
+  }
+
+  async function checkFocus(): Promise<void> {
+    const focus = await readFocus()
+    if (!focus || disposed || !latest) return
+    const signature = focusSignature(focus)
+    if (signature === lastFocusSig) return
+    lastFocusSig = signature
+    const ws = localWorkspaceFor(latest.workspaces, focus.worktreeId)
+    const agent = ws && matchFocus(latest.agents, ws.id, focus)
+    // Reuse only an already verified binding. A new tab, alias or workspace
+    // needs a scan, but a switch between known chats need not wait for history.
+    if (ws && ws.focused && agent?.isLive && (!focus.orcaSessionId || agent.orcaSessionId === focus.orcaSessionId)) {
+      latest = {
+        ...latest, generatedAt: nextTimestamp(), focusedWorkspaceId: ws.id, focusedAgentId: agent.id,
+        agents: latest.agents.map(item => ({ ...item, isFocusedSession: item.id === agent.id }))
+      }
+      broadcast(latest)
+      return
+    }
+    schedulePush()
+  }
+
+  async function enrichChildren(agents: AgentRecord[], force: boolean): Promise<AgentRecord[]> {
+    const ids = agents.flatMap(a => a.orcaSessionId ? [a.orcaSessionId] : [])
+    if (!ids.length) return agents
+    const roster = await withJournal(db => childIndex.read(db, ids, force))
+    if (!roster) return agents
+    let changed = false
+    const next = agents.map(agent => {
+      const subagents = agent.orcaSessionId ? roster.get(agent.orcaSessionId) : undefined
+      if (agent.subagents === subagents || JSON.stringify(agent.subagents) === JSON.stringify(subagents)) return agent
+      changed = true
+      const updated = { ...agent }
+      if (subagents) updated.subagents = subagents
+      else delete updated.subagents
+      return updated
+    })
+    return changed ? next : agents
+  }
+
+  async function checkChildren(): Promise<void> {
+    const base = latest
+    if (!base || disposed || snapshotInFlight) return
+    const agents = await enrichChildren(base.agents, false)
+    if (disposed || base !== latest || snapshotInFlight || agents === base.agents) return
+    directory.commit(agents)
+    latest = { ...base, generatedAt: nextTimestamp(), agents }
+    broadcast(latest)
+  }
 
   const storageReady = (async () => {
     if (!orca.host.has('storage.get')) return
@@ -155,10 +241,9 @@ export default function activate(orca: OrcaWorkerApi) {
 
   async function collectSnapshot(): Promise<TopologySnapshot> {
     await storageReady
-    const generatedAt = Date.now()
+    const startedAt = Date.now()
     const warnings: string[] = []
-    const localFocus: LocalFocusInfo | null = await readLocalActiveFocus()
-    lastFocusSig = focusSignature(localFocus)
+    const initialFocus = await readFocus()
 
     let focusedContext: {
       workspaceId?: string
@@ -245,19 +330,12 @@ export default function activate(orca: OrcaWorkerApi) {
       }
     }
 
-    let localWorkspaceId: string | null = null
-    if (localFocus?.worktreeId) {
-      const normalizedLocal = localFocus.worktreeId.replace(/^(id:|worktree:)/, '')
-      const exact = workspaces.find(ws => ws.id.replace(/^(id:|worktree:)/, '') === normalizedLocal)
-      const pathMatches = workspaces.filter(ws => ws.path && normalizedLocal.endsWith(`::${ws.path}`))
-      const matchedWs = exact ?? (pathMatches.length === 1 ? pathMatches[0] : undefined)
-      if (matchedWs) {
-        localWorkspaceId = matchedWs.id
-        focusedWorkspaceId = matchedWs.id
-        for (const ws of workspaces) {
-          ws.focused = ws.id === matchedWs.id
-        }
-      }
+    const initialWs = localWorkspaceFor(workspaces, initialFocus?.worktreeId)
+    // A live workspace switch can precede the profile DB commit.
+    const hostWs = workspaces.find(ws => ws.id === focusedWorkspaceId)
+    if (initialWs && !hostWs) {
+      focusedWorkspaceId = initialWs.id
+      for (const ws of workspaces) ws.focused = ws === initialWs
     }
 
     if (workspaces.length === 0 && focusedContext) {
@@ -324,6 +402,16 @@ export default function activate(orca: OrcaWorkerApi) {
             runningSessionWorkspaceIds.has(ws.id)
         )
         .sort((a, b) => Number(b.focused) - Number(a.focused))
+      // Keep the existing priority and cap, then fill unused slots with
+      // otherwise inactive workspaces that still contain structured chats.
+      const included = new Set(targets)
+      for (const id of await readChatWorktrees()) {
+        const ws = localWorkspaceFor(workspaces, id)
+        if (ws && !included.has(ws)) {
+          targets.push(ws)
+          included.add(ws)
+        }
+      }
       const scanTargets = targets.slice(0, MAX_WORKSPACES_FOR_AGENT_SCAN)
       if (scanTargets.length < targets.length) {
         warnings.push(`仅扫描 ${scanTargets.length}/${targets.length} 个活跃工作区，已优先读取当前工作区`)
@@ -339,7 +427,7 @@ export default function activate(orca: OrcaWorkerApi) {
             failed++
           }
         })
-        if (failed) warnings.push(`${failed} 个工作区的分身读取失败`)
+        if (failed) warnings.push(`${failed} 个工作区的 agent 读取失败`)
       } else if (focusedContext?.workspaceId ?? focusedWorkspaceId) {
         // Before host API 1.10 only the host's current workspace can be read.
         const id = focusedContext?.workspaceId ?? focusedWorkspaceId!
@@ -347,14 +435,36 @@ export default function activate(orca: OrcaWorkerApi) {
           const res = await orca.host.call('agents.list', {})
           listedByWorkspace.set(id, res.agents)
         } catch (error) {
-          warnings.push(`当前工作区分身读取失败（${errorCodeOf(error)}）`)
+          warnings.push(`当前工作区 agent 读取失败（${errorCodeOf(error)}）`)
         }
       }
     }
 
-    const agents = directory.merge(workspaces, listedByWorkspace, sessions, generatedAt)
-    const focused = localFocus && localWorkspaceId && localWorkspaces.has(localWorkspaceId)
-      ? matchFocus(agents, localWorkspaceId, localFocus) : null
+    // The user may have switched again during a slow history or host call.
+    const localFocus = await readFocus() ?? initialFocus
+    const candidate = localWorkspaceFor(workspaces, localFocus?.worktreeId)
+    // Ignore an old persisted workspace, but accept a switch during this scan.
+    const profileLagging = hostWs && candidate !== hostWs && candidate === initialWs
+    const localWs = profileLagging ? null : candidate
+    if (localWs && localFocus) {
+      if (localWs.id !== focusedWorkspaceId && !listedByWorkspace.has(localWs.id)) schedulePush()
+      focusedWorkspaceId = localWs.id
+      for (const ws of workspaces) ws.focused = ws === localWs
+      const listed = listedByWorkspace.get(localWs.id)
+      if (listed) {
+        const items = listed.slice()
+        includeActiveChat(items, localFocus)
+        listedByWorkspace.set(localWs.id, items)
+      }
+    }
+    const parents = await withJournal(historyParents).catch(() => {
+      warnings.push('暂时无法读取含 subagent 的历史会话')
+      return null
+    })
+    const archived = historicalWorkspaces(projects, workspaces, parents ?? [])
+    for (const ws of archived) localWorkspaces.add(ws.id)
+    let agents = directory.merge([...workspaces, ...archived], listedByWorkspace, sessions, startedAt, parents ?? [])
+    const focused = localFocus && localWs ? matchFocus(agents, localWs.id, localFocus) : null
     if (focused && localFocus) {
       focused.isFocusedSession = true
       focused.orcaSessionId = localFocus.orcaSessionId
@@ -390,6 +500,17 @@ export default function activate(orca: OrcaWorkerApi) {
       warnings.push('暂时无法读取本地会话信息')
     }
 
+    try {
+      agents = await enrichChildren(agents, true)
+    } catch {
+      for (const agent of agents) {
+        const previous = directory.get(agent.id)
+        if (agent.orcaSessionId && agent.orcaSessionId === previous?.orcaSessionId && previous.subagents) {
+          agent.subagents = previous.subagents
+        }
+      }
+      warnings.push('subagent 时间线暂时不可用')
+    }
     directory.commit(agents)
     const counts: SnapshotCounts = {
       working: 0,
@@ -411,12 +532,14 @@ export default function activate(orca: OrcaWorkerApi) {
       }
     }
 
-    return {
-      generatedAt,
+    lastFocusSig = focusSignature(localFocus)
+    lastScanAt = Date.now()
+    latest = {
+      generatedAt: nextTimestamp(),
       focusedWorkspaceId,
       focusedAgentId: focused?.id ?? null,
       projects,
-      workspaces,
+      workspaces: [...workspaces, ...archived],
       agents,
       timeline: timeline.map(event => ({
         ...event,
@@ -425,6 +548,7 @@ export default function activate(orca: OrcaWorkerApi) {
       counts,
       warnings
     }
+    return latest
   }
 
   function schedulePush(): void {
@@ -448,7 +572,7 @@ export default function activate(orca: OrcaWorkerApi) {
         return
       }
       const snapshot = await buildSnapshot()
-      if (!disposed) orca.panels.post('topology.updated', { snapshot })
+      broadcast(snapshot)
     } catch (error) {
       orca.log(`snapshot push failed: ${errorCodeOf(error)}`)
     }
@@ -456,7 +580,16 @@ export default function activate(orca: OrcaWorkerApi) {
 
   disposables.push(
     orca.panels.handle('topology.snapshot', async () => {
+      // A manual request must sample after the click. Concurrent waiters
+      // join a single trailing scan, even if the preceding one failed.
+      if (snapshotInFlight) await snapshotInFlight.catch(() => {})
       return buildSnapshot()
+    }),
+    orca.panels.handle('topology.sync', async ({ since }) => {
+      if (!latest || Date.now() - lastScanAt >= 15_000) return buildSnapshot()
+      await checkFocus()
+      await checkChildren().catch(() => {}) // Full scans surface persistent journal errors.
+      return latest.generatedAt > since ? latest : null
     })
   )
 
@@ -466,7 +599,15 @@ export default function activate(orca: OrcaWorkerApi) {
       if (!agent || agent.sessionId !== input.sessionId || agent.orcaSessionId !== input.orcaSessionId) {
         throw new Error('会话已变更，请刷新拓扑')
       }
-      return readSessionDetail({ agentId: agent.id, sessionId: agent.sessionId, orcaSessionId: agent.orcaSessionId })
+      const request = { agentId: agent.id, sessionId: agent.sessionId, orcaSessionId: agent.orcaSessionId }
+      if (input.child === undefined) return readSessionDetail(request)
+      const child = agent.subagents?.find(item => item.id === input.child?.id && item.epoch === input.child?.epoch)
+      if (!child || !agent.orcaSessionId || (input.before !== undefined && !Number.isSafeInteger(input.before))) {
+        throw new Error('子会话已变更，请刷新拓扑')
+      }
+      return readSessionDetail({
+        ...request, child: { id: child.id, epoch: child.epoch }, before: input.before
+      })
     })
   )
 
@@ -504,23 +645,25 @@ export default function activate(orca: OrcaWorkerApi) {
   )
 
   disposables.push(
+    watchJournal(() => {
+      if (disposed || journalTimer || !latest) return
+      journalTimer = setTimeout(() => {
+        journalTimer = null
+        void checkChildren().catch(() => {}) // Reconcile again on the next visible sync.
+      }, 350)
+    }),
     watchLocalFocus(() => {
       if (disposed || focusCheckTimer) return
       focusCheckTimer = setTimeout(() => {
         focusCheckTimer = null
-        void readLocalActiveFocus().then((nextFocus) => {
-          const nextSig = focusSignature(nextFocus)
-          if (nextSig !== lastFocusSig) {
-            lastFocusSig = nextSig
-            schedulePush()
-          }
-        })
-      }, 140)
+        void checkFocus().catch(error => orca.log(`focus update failed: ${errorCodeOf(error)}`))
+      }, 50)
     })
   )
 
   activeCleanup = async () => {
     disposed = true
+    if (journalTimer) clearTimeout(journalTimer)
     if (pushTimer) {
       clearTimeout(pushTimer)
       pushTimer = null

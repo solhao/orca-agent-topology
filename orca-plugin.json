@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "agent-topology",
-  "name": "分身实况",
-  "version": "0.2.0",
-  "description": "按项目与工作区展示 Orca 分身自动拓扑与只读实况时间线。",
+  "name": "agent 实况",
+  "version": "0.3.3",
+  "description": "按项目与工作区展示 Orca agent 拓扑、subagent 时间线与只读工作历史。",
   "engines": {
     "orca": ">=1.4.300"
   },
@@ -14,7 +14,7 @@
     "panels": [
       {
         "id": "agent-topology",
-        "title": "分身实况",
+        "title": "agent 实况",
         "icon": {
           "path": "M4 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M16 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M16 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M8 6h8M6 8v6a4 4 0 0 0 4 4h6",
           "viewBox": "0 0 24 24",

@@ -1,4 +1,8 @@
 import {
+  childStateLabel,
+  formatClockTime,
+  formatDuration,
+  timelineGroups,
   collectLineageIds,
   computeEdgePath,
   formatRelativeTime,
@@ -13,16 +17,22 @@ export function renderGraphView(
   graph: TopologyGraph,
   selectedId: string | null,
   now: number,
-  onSelect: (id: string) => void
+  onSelect: (id: string) => void,
+  expanded: Set<string>,
+  onToggle: (group: string, open: boolean, parent: string, selected: boolean) => void
 ): { view: HTMLElement; disconnect: () => void } {
   const view = el('div', 'graph-view')
   const lineage = collectLineageIds(graph, selectedId)
   const nodes = new Map<string, HTMLButtonElement>()
+  const branches: { fromId: string; toId: string; kind: 'child'; isHistory: boolean }[] = []
   const headings = el('div', 'graph-headings')
-  const kinds = ['project', 'workspace', 'agent'] as const
-  const labels = ['项目', '工作区', '分身']
+  const hasChildren = graph.columns[3].length > 0
+  view.classList.toggle('with-children', hasChildren)
+  const kinds = ['project', 'workspace', 'agent', 'network'] as const
+  const labels = ['项目', '工作区', 'agent', 'subagent']
 
   graph.columns.forEach((column, i) => {
+    if (i === 3 && !hasChildren) return
     const count = column.length
     const heading = el('div', 'graph-heading')
     heading.append(icon(kinds[i]!), el('span', undefined, labels[i]), el('span', 'count', String(count)))
@@ -32,12 +42,12 @@ export function renderGraphView(
   function renderNode(node: TopologyNode): HTMLButtonElement {
     const selected = selectedId === node.id
     const focused = node.isFocusedSession || (node.kind === 'workspace' && node.focused)
-    const status = stateLabel(node.state, node.rawState)
+    const status = node.workspace?.historyOnly ? '历史工作区' : node.child ? childStateLabel(node.child.state) : stateLabel(node.state, node.rawState)
     const relative = (at: number) => node.updatedAt ? formatRelativeTime(node.updatedAt, at) : ''
     const parent = node.parentId ? graph.nodeById.get(node.parentId) : null
     const branch = node.branch === parent?.branch ? null : node.branch
     const tooltip = (at: number) => [node.roleLabel, node.title, status, relative(at), node.subtitle, branch,
-      node.engineLabel, node.agent?.modelName, node.hostBadge, node.unread ? '未读' : null,
+      node.engineLabel, node.child ? node.child.model : node.agent?.modelName, node.hostBadge, node.unread ? '未读' : null,
       node.sharedRepoCount > 1 ? `${node.sharedRepoCount} 个并行工作区` : null].filter(Boolean).join(' · ')
     const btn = button(node.id, 'topo-node', '', () => onSelect(node.id))
     bindTime(btn, now, tooltip, 'title')
@@ -60,7 +70,14 @@ export function renderGraphView(
     }
     const row = el('span', 'node-state')
     row.append(icon(node.state), el('span', 'state-text', status))
-    if (focused) row.append(el('span', 'current-tag', '当前'))
+    if (node.child) {
+      const child = node.child
+      const elapsed = el('span', 'child-elapsed')
+      if (child.startedAt && (child.settledAt || node.state === 'working')) {
+        bindTime(elapsed, now, at => formatDuration((child.settledAt ?? at) - child.startedAt) ?? '')
+      }
+      row.append(elapsed)
+    } else if (focused) row.append(el('span', 'current-tag', '当前'))
     else if (node.unread) row.append(el('span', 'current-tag', '未读'))
     else if (node.updatedAt && node.agent) {
       const time = el('span', 'node-time')
@@ -71,11 +88,51 @@ export function renderGraphView(
     const count = graph.childrenById.get(node.id)?.length ?? 0
     let meta = `${count} 工作区`
     if (node.agent) meta = node.modelLabel ?? node.engineLabel ?? ''
-    if (node.workspace) meta = branch && branch !== node.title ? branch : `${count} 分身`
+    if (node.kind === 'agent' && count) meta = [meta, count + ' subagent'].filter(Boolean).join(' · ')
+    if (node.child) {
+      const time = node.child.startedAt ? formatClockTime(node.child.startedAt).slice(0, 5) : ''
+      meta = [time, node.modelLabel].filter(Boolean).join(' · ')
+    }
+    if (node.workspace) meta = branch && branch !== node.title ? branch : `${count} agent`
     if (node.project) btn.append(icon('project'))
     btn.append(title, row)
     if (meta) btn.append(el('span', 'node-meta', meta))
     return btn
+  }
+
+  function renderBranch(agent: TopologyNode): HTMLElement {
+    const branch = el('div', 'agent-branch')
+    branch.append(renderNode(agent))
+    const children = graph.childrenById.get(agent.id)
+    if (!children?.length) return branch
+    const rail = el('div', 'child-rail')
+    rail.setAttribute('aria-label', 'subagent 时间线')
+    rail.classList.toggle('linked', lineage.has(agent.id))
+    for (const group of timelineGroups(children)) {
+      if (!group.live) {
+        const key = 'fold:' + group.nodes[0]!.id
+        const selected = group.nodes.some(node => node.id === selectedId)
+        const open = expanded.has(key) || selected
+        const errors = group.nodes.filter(node => node.child!.state === 'failed').length
+        const other = group.nodes.filter(node => node.child!.state === 'stopped' || node.child!.state === 'unverifiable').length
+        const fold = button(key, 'child-fold', open ? '收起已结束的 subagent' : '展开已结束的 subagent',
+          () => onToggle(key, !open, agent.id, selected))
+        fold.setAttribute('aria-expanded', String(open))
+        fold.append(icon(open ? 'down' : 'next'), el('span', undefined, '已结束 · ' + group.nodes.length))
+        if (errors) fold.append(el('span', 'child-error', errors + ' 失败'))
+        if (other) fold.append(el('span', 'child-error', other + ' 停止或未知'))
+        nodes.set(key, fold)
+        branches.push({ fromId: agent.id, toId: key, kind: 'child', isHistory: true })
+        rail.append(fold)
+        if (!open) continue
+      }
+      for (const node of group.nodes) {
+        branches.push({ fromId: agent.id, toId: node.id, kind: 'child', isHistory: !group.live })
+        rail.append(renderNode(node))
+      }
+    }
+    branch.append(rail)
+    return branch
   }
 
   // Each parent shares a grid row with its own group. Unlike three independent
@@ -93,7 +150,7 @@ export function renderGraphView(
       const row = el('div', 'workspace-lane')
       const agents = el('div', 'agent-group')
       for (const agent of graph.childrenById.get(workspace.id) ?? []) {
-        agents.append(renderNode(agent))
+        agents.append(renderBranch(agent))
       }
       row.append(renderNode(workspace), agents)
       workspaces.append(row)
@@ -121,7 +178,7 @@ export function renderGraphView(
   }
   svg.append(defs)
   const activePaths = svgEl('g')
-  const paths = graph.edges.map(edge => {
+  const paths = [...graph.edges, ...branches].map(edge => {
     const active = lineage.has(edge.fromId) && lineage.has(edge.toId)
     const path = svgEl('path', 'topo-edge')
     path.classList.toggle('active', active)
@@ -136,7 +193,8 @@ export function renderGraphView(
   // Only sticky parents move relative to the canvas while scrolling. Cache
   // leaf geometry until the next layout change, even for a large fan-out.
   const boxes = new Map<string, RectBox>()
-  const sticky = new Map([...nodes].filter(([id]) => id === selectedId || graph.nodeById.get(id)?.kind !== 'agent'))
+  const sticky = new Map([...nodes].filter(([id]) =>
+    id === selectedId || graph.childrenById.has(id) || (graph.nodeById.get(id)?.layer ?? 3) < 2))
   let frame = 0
   let lastWidth = 0
   let lastHeight = 0
@@ -170,7 +228,8 @@ export function renderGraphView(
       const from = boxes.get(edge.fromId)!
       const to = boxes.get(edge.toId)!
       const stacked = edge.kind === 'project-workspace' && to.x < from.x + from.w
-      const d = computeEdgePath(from, to, stacked)
+      // In stacked mode CSS draws a vertical time rail below the agent.
+      const d = edge.kind === 'child' && to.x < from.x + from.w ? '' : computeEdgePath(from, to, stacked)
       if (d !== path.getAttribute('d')) path.setAttribute('d', d)
     }
   }
