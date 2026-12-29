@@ -564,14 +564,7 @@ export function resolveFocusSelection(
   if (focusedSessionNode) return focusedSessionNode.id
   if (focusedWorkspaceId) {
     const wsNodeId = `workspace:${focusedWorkspaceId}`
-    const wsAgents = (graph.childrenById.get(wsNodeId) ?? []).filter((node) => !node.isHistoryOnly)
-    // No reliable chat identity: don't mark a different busy chat as selected.
-    if (!focusedAgentId && wsAgents.length > 1 && graph.nodeById.has(wsNodeId)) return wsNodeId
-    const attention = wsAgents.find((node) => node.state === 'attention')
-    if (attention) return attention.id
-    const working = wsAgents.find((node) => node.state === 'working')
-    if (working) return working.id
-    if (wsAgents[0]) return wsAgents[0].id
+    // Activity and ordering do not prove which tab is focused.
     if (graph.nodeById.has(wsNodeId)) return wsNodeId
   }
   return null
@@ -609,7 +602,7 @@ export function resolveDefaultSelection(
   return graph.nodes[0]?.id ?? null
 }
 
-export function collectLineageIds(graph: TopologyGraph, selectedId: string | null): Set<string> {
+export function collectLineageIds(graph: TopologyGraph, selectedId: string | null, descendants = true): Set<string> {
   const ids = new Set<string>()
   if (!selectedId || !graph.nodeById.has(selectedId)) return ids
   ids.add(selectedId)
@@ -620,6 +613,7 @@ export function collectLineageIds(graph: TopologyGraph, selectedId: string | nul
     parent = graph.nodeById.get(parent)?.parentId ?? null
   }
 
+  if (!descendants) return ids
   const stack = [...(graph.childrenById.get(selectedId) ?? [])]
   while (stack.length > 0) {
     const next = stack.pop()!

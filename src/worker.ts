@@ -146,14 +146,16 @@ export function activateWithFocus(
     if (!focus || disposed || !latest) return
     const signature = focusSignature(focus)
     if (signature === lastFocusSig) return
-    lastFocusSig = signature
     const ws = localWorkspaceFor(latest.workspaces, focus.worktreeId)
     const agent = ws && matchFocus(latest.agents, ws.id, focus)
-    // Reuse only an already verified binding. A new tab, alias or workspace
-    // needs a scan, but a switch between known chats need not wait for history.
-    if (ws && ws.focused && agent?.isLive && (!focus.orcaSessionId || agent.orcaSessionId === focus.orcaSessionId)) {
+    // Move the workspace and leaf together, even across projects. Only
+    // reuse an existing binding; a new chat still needs a directory scan.
+    if (ws && agent?.isLive && (!focus.orcaSessionId || agent.orcaSessionId === focus.orcaSessionId)) {
+      lastFocusSig = signature
+      if (ws.focused && latest.focusedAgentId === agent.id) return
       latest = {
         ...latest, generatedAt: nextTimestamp(), focusedWorkspaceId: ws.id, focusedAgentId: agent.id,
+        workspaces: latest.workspaces.map(item => ({ ...item, focused: item.id === ws.id })),
         agents: latest.agents.map(item => ({ ...item, isFocusedSession: item.id === agent.id }))
       }
       broadcast(latest)
@@ -441,11 +443,27 @@ export function activateWithFocus(
     }
 
     // The user may have switched again during a slow history or host call.
-    const localFocus = await readFocus() ?? initialFocus
-    const candidate = localWorkspaceFor(workspaces, localFocus?.worktreeId)
-    // Ignore an old persisted workspace, but accept a switch during this scan.
-    const profileLagging = hostWs && candidate !== hostWs && candidate === initialWs
-    const localWs = profileLagging ? null : candidate
+    let localFocus = await readFocus() ?? initialFocus
+    let candidate = localWorkspaceFor(workspaces, localFocus?.worktreeId)
+    // The host announces a workspace before SQLite commits the active tab.
+    // Briefly join those two signals instead of publishing an intermediate
+    // workspace selection. Do not delay unrelated scans or terminal-only hosts.
+    if (hostWs && initialWs && candidate === initialWs && candidate !== hostWs) {
+      for (const delay of [35, 70, 115]) {
+        if (disposed) break
+        await new Promise(resolve => setTimeout(resolve, delay))
+        localFocus = await readFocus() ?? localFocus
+        candidate = localWorkspaceFor(workspaces, localFocus?.worktreeId)
+        if (candidate !== initialWs) break
+      }
+    }
+    let localWs = candidate
+    if (hostWs && candidate && candidate !== hostWs && candidate === initialWs) {
+      // The host read itself may predate the switch. Resolve the conflict
+      // once more rather than pinning a stale workspace for the next scan.
+      const current = await orca.host.call('workspace.readContext', {}).catch(() => null)
+      if (current?.workspaceId !== candidate.id) localWs = null
+    }
     if (localWs && localFocus) {
       if (localWs.id !== focusedWorkspaceId && !listedByWorkspace.has(localWs.id)) schedulePush()
       focusedWorkspaceId = localWs.id
@@ -464,11 +482,8 @@ export function activateWithFocus(
     const archived = historicalWorkspaces(projects, workspaces, parents ?? [])
     for (const ws of archived) localWorkspaces.add(ws.id)
     let agents = directory.merge([...workspaces, ...archived], listedByWorkspace, sessions, startedAt, parents ?? [])
-    const focused = localFocus && localWs ? matchFocus(agents, localWs.id, localFocus) : null
-    if (focused && localFocus) {
-      focused.isFocusedSession = true
-      focused.orcaSessionId = localFocus.orcaSessionId
-    }
+    const direct = localFocus && localWs ? matchFocus(agents, localWs.id, localFocus) : null
+    if (direct && localFocus?.orcaSessionId) direct.orcaSessionId = localFocus.orcaSessionId
 
     // Keep the scoped graph id and status, but expose no local lookup key.
     // This also prevents the detail handler from accepting a forged alias.
@@ -511,6 +526,23 @@ export function activateWithFocus(
       }
       warnings.push('subagent 时间线暂时不可用')
     }
+    // Metadata enrichment can establish an exact binding that the first
+    // pass could not see. Recheck after all asynchronous work, so a late
+    // full scan never replaces a faster tab switch with stale highlights.
+    const finalFocus = await readFocus() ?? localFocus
+    const finalWs = localWorkspaceFor(workspaces, finalFocus?.worktreeId)
+    const moved = finalWs && finalWs !== candidate
+    const target = moved ? finalWs : localWs
+    if (moved) {
+      focusedWorkspaceId = finalWs.id
+      for (const ws of workspaces) ws.focused = ws === finalWs
+      if (!listedByWorkspace.has(finalWs.id)) schedulePush()
+    }
+    const focused = target && finalFocus ? matchFocus(agents, target.id, finalFocus) : null
+    if (focused) focused.isFocusedSession = true
+    if (finalFocus?.orcaSessionId && !focused && focusSignature(finalFocus) !== focusSignature(localFocus)) {
+      schedulePush()
+    }
     directory.commit(agents)
     const counts: SnapshotCounts = {
       working: 0,
@@ -532,7 +564,7 @@ export function activateWithFocus(
       }
     }
 
-    lastFocusSig = focusSignature(localFocus)
+    lastFocusSig = focusSignature(finalFocus)
     lastScanAt = Date.now()
     latest = {
       generatedAt: nextTimestamp(),

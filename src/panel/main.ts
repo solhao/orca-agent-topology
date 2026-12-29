@@ -41,6 +41,7 @@ const state = {
   activeOnly: true,
   includeHistory: false,
   followFocus: true,
+  explicitWorkspace: false,
   selectedId: null as string | null,
   autoScrollPinned: true,
   expandedTitle: false,
@@ -239,7 +240,8 @@ function renderDetailOnly(): void {
   restoreFocus(key)
 }
 
-function selectNode(id: string, inspect: boolean): void {
+function selectNode(id: string, inspect: boolean, explicit = true): void {
+  state.explicitWorkspace = explicit && currentGraph?.nodeById.get(id)?.kind === 'workspace'
   state.selectedId = id
   if (inspect && !split.matches) state.detailOpen = true
   render({ reveal: true, focusKey: state.detailOpen ? 'back' : id, sync: inspect })
@@ -267,7 +269,7 @@ function jumpToFocusedSession(): void {
     return
   }
   const target = resolveFocusSelection(currentGraph, snapshot.focusedWorkspaceId, snapshot.focusedAgentId)
-  if (target) selectNode(target, false)
+  if (target) selectNode(target, false, false)
   else render()
 }
 
@@ -775,7 +777,7 @@ function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
         else state.expandedGroups.delete(key)
         if (!open && selected) state.selectedId = parent
         render({ focusKey: key })
-      })
+      }, state.explicitWorkspace)
     disconnectGraph = disconnect
     pane.append(view)
   }
@@ -800,9 +802,14 @@ function render({ reveal, focusKey = activeKey(), sync, follow }: RenderOptions 
   if (snapshot && graph) {
     if (follow && !filteredFocus(snapshot, graph)) {
       const target = resolveFocusSelection(graph, snapshot.focusedWorkspaceId, snapshot.focusedAgentId)
-      if (target) state.selectedId = target
+      if (target) {
+        state.selectedId = target
+        state.explicitWorkspace = false
+      }
     }
-    state.selectedId = resolveDefaultSelection(graph, state.selectedId, snapshot.focusedWorkspaceId, snapshot.focusedAgentId)
+    const next = resolveDefaultSelection(graph, state.selectedId, snapshot.focusedWorkspaceId, snapshot.focusedAgentId)
+    if (next !== state.selectedId) state.explicitWorkspace = false
+    state.selectedId = next
   }
   if (!state.selectedId || split.matches) state.detailOpen = false
   const agent = selectedAgent()

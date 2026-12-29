@@ -16,7 +16,7 @@ Review the requested access in Orca, then open the plugin in the right sidebar. 
 
 ## Explore the graph
 
-- **Follow the active conversation.** Switching tabs or workspaces moves the highlight. A green path shows your selection; the current-session marker identifies Orca's focus. Turn off focus following to keep inspecting another branch.
+- **Follow the active conversation.** Switching tabs or workspaces moves the highlight. When a tab is still loading, only the workspace path is highlighted. Selecting the workspace yourself highlights all its agents. A green path shows your selection; the current-session marker identifies Orca's focus. Turn off focus following to keep inspecting another branch.
 - **Filter by status.** Select a status to show matching agents and their ancestors. Select it again to clear the filter. With no status filter, enable history to see closed conversations and previously active workspaces.
 - **Inspect a subagent.** Active and waiting subagents appear individually in start-time order. Consecutive finished entries collapse into a group that flags failures. Expand a group and select a node to read its replies, tool names, outcomes, and durations. A resumed subagent reappears as a separate node.
 - **Read without losing your place.** User messages appear on the right and replies on the left. Scroll up to pause automatic scrolling, or jump to the latest message to resume it. On narrow panels, go back to the graph to return to the same position.

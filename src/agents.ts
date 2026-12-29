@@ -339,9 +339,16 @@ export function includeActiveChat(items: ListedAgent[], focus: LocalFocusInfo): 
 export function matchFocus(agents: readonly AgentRecord[], workspaceId: string, focus: LocalFocusInfo): AgentRecord | null {
   const local = agents.filter(agent => agent.workspaceId === workspaceId)
   if (focus.orcaSessionId || focus.nativeSessionId) {
-    const exact = local.find(agent => agent.sessionId &&
+    // The native alias is not always available during a tab change. The
+    // verified Orca journal ID is stronger than a title or a busy state.
+    if (focus.orcaSessionId) {
+      const bound = local.filter(agent => agent.orcaSessionId === focus.orcaSessionId)
+      if (bound.length) return bound.length === 1 ? bound[0]! : null
+    }
+    const exact = local.filter(agent => agent.sessionId &&
+      (!agent.orcaSessionId || !focus.orcaSessionId || agent.orcaSessionId === focus.orcaSessionId) &&
       (agent.sessionId === focus.nativeSessionId || agent.sessionId === focus.orcaSessionId))
-    if (exact) return exact
+    if (exact.length) return exact.length === 1 ? exact[0]! : null
   }
   const candidates = local.filter(agent => agent.isLive && (
     (focus.activeTabId && agent.paneKey?.startsWith(focus.activeTabId + ':')) ||
@@ -351,7 +358,7 @@ export function matchFocus(agents: readonly AgentRecord[], workspaceId: string, 
     const match = candidates[0]!
     if (!match.sessionId || (!focus.nativeSessionId && !focus.orcaSessionId)) return match
   }
-  if (focus.nativeSessionId || focus.orcaSessionId || !focus.tabLabel) return null
+  if (focus.nativeSessionId || focus.orcaSessionId || !focus.terminalId || !focus.tabLabel) return null
   const sameLabel = local.filter(agent => agent.isLive && agent.title === focus.tabLabel)
   return sameLabel.length === 1 ? sameLabel[0]! : null
 }

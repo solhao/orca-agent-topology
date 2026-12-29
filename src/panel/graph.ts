@@ -19,10 +19,13 @@ export function renderGraphView(
   now: number,
   onSelect: (id: string) => void,
   expanded: Set<string>,
-  onToggle: (group: string, open: boolean, parent: string, selected: boolean) => void
+  onToggle: (group: string, open: boolean, parent: string, selected: boolean) => void,
+  explicitWorkspace: boolean
 ): { view: HTMLElement; disconnect: () => void } {
   const view = el('div', 'graph-view')
-  const lineage = collectLineageIds(graph, selectedId)
+  // Automatic workspace focus is not a request to select all of its agents.
+  const workspaceFallback = !explicitWorkspace && !!selectedId && graph.nodeById.get(selectedId)?.kind === 'workspace'
+  const lineage = collectLineageIds(graph, selectedId, !workspaceFallback)
   const nodes = new Map<string, HTMLButtonElement>()
   const branches: { fromId: string; toId: string; kind: 'child'; isHistory: boolean }[] = []
   const headings = el('div', 'graph-headings')
