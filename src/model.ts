@@ -69,7 +69,6 @@ export interface TopologyGraph {
   columns: [TopologyNode[], TopologyNode[], TopologyNode[], TopologyNode[]]
   edges: TopologyEdge[]
   hiddenWorkspaceCount: number
-  activeOnlyFallback: boolean
 }
 
 export interface RectBox {
@@ -271,11 +270,18 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
   // Filter the leaves first. Counts, state and navigation then describe the
   // same visible branches; an empty workspace can never impersonate an agent.
   const filtering = options.filter !== 'all'
+  // This switch belongs to topology only. A settled turn is a result;
+  // an idle chat without work is not. Orca supplies unread at workspace
+  // granularity, so keep the possible owners until it has been read.
+  const hideIdle = options.activeOnly && !options.execution && !filtering
+  const unread = new Set(snapshot.workspaces.filter(ws => ws.unread).map(ws => ws.id))
   const agentsByWorkspace = new Map<string, AgentRecord[]>()
   for (const agent of snapshot.agents) {
     // A resumed chat may reach the history index before the live agent list.
-    if (agent.isHistoryOnly && (filtering || (!options.includeHistory && !agent.isFocusedSession && !agent.subagents?.some(childActive)))) continue
-    if (filtering && agent.state !== options.filter) continue
+    if (filtering && (agent.isHistoryOnly || agent.state !== options.filter)) continue
+    const keep = agent.isFocusedSession || agent.id === snapshot.focusedAgentId || agent.subagents?.some(childActive)
+    if (agent.isHistoryOnly && !options.includeHistory && !keep) continue
+    if (hideIdle && agent.state === 'idle' && !keep && !unread.has(agent.workspaceId)) continue
     const list = agentsByWorkspace.get(agent.workspaceId)
     if (list) list.push(agent)
     else agentsByWorkspace.set(agent.workspaceId, [agent])
@@ -288,29 +294,12 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
     })
   }
 
-  const isWorkspaceActive = (ws: WorkspaceRecord): boolean => {
-    const agents = agentsByWorkspace.get(ws.id)
-    if (agents && agents.length > 0) return true
-    if (ws.focused) return true
-    if (ws.unread) return true
-    if (ws.terminalCount > 0) return true
-    return ws.rawState !== 'inactive'
-  }
-
-  const candidates = snapshot.workspaces.filter(ws => !ws.historyOnly ||
-    (options.includeHistory && !filtering && agentsByWorkspace.has(ws.id)))
-  let retainedWorkspaces = candidates
-  let hiddenWorkspaceCount = 0
-  let activeOnlyFallback = false
-  if (options.activeOnly && candidates.length > 0) {
-    const activeList = candidates.filter(isWorkspaceActive)
-    if (activeList.length > 0) {
-      hiddenWorkspaceCount = candidates.length - activeList.length
-      retainedWorkspaces = activeList
-    } else {
-      activeOnlyFallback = true
-    }
-  }
+  const candidates = snapshot.workspaces.filter(ws => !ws.historyOnly || agentsByWorkspace.has(ws.id))
+  const retainedWorkspaces = hideIdle ? candidates.filter(ws =>
+    agentsByWorkspace.has(ws.id) || ws.focused || ws.unread ||
+    ws.rawState === 'working' || ws.rawState === 'permission'
+  ) : candidates
+  const hiddenWorkspaceCount = candidates.length - retainedWorkspaces.length
 
   const workspacesByProject = new Map<string, WorkspaceRecord[]>()
   for (const ws of retainedWorkspaces) {
@@ -426,7 +415,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
           parentId: ws.threadHome ? projectNodeId : wsNodeId,
           layer: 2,
           title: agent.title,
-          subtitle: agent.taskTitle ?? agent.latestSummary ?? (agent.isHistoryOnly ? '历史会话' : null),
+          subtitle: distinctTask(agent) ?? agent.latestSummary ?? (agent.isHistoryOnly ? '历史会话' : null),
           state: agent.state,
           rawState: agent.rawState,
           focused: ws.focused && agent.isLive,
@@ -536,7 +525,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
       (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || compareStrings(a.id, b.id))
     columns[3] = columns[2].flatMap(node => childrenById.get(node.id) ?? [])
   }
-  return { nodes, nodeById, childrenById, columns, edges, hiddenWorkspaceCount, activeOnlyFallback,
+  return { nodes, nodeById, childrenById, columns, edges, hiddenWorkspaceCount,
     execution: options.execution }
 }
 
@@ -545,6 +534,11 @@ const priorities = ['attention', 'working', 'done', 'idle', 'history'] as const
 export function childStateLabel(state: SubagentRecord['state']): string {
   return { working: '运行中', blocked: '需处理', waiting: '等待中', completed: '已完成',
     idle: '已空闲', failed: '失败', stopped: '已停止', unverifiable: '状态未知' }[state]
+}
+
+export function distinctTask(agent: AgentRecord): string | null {
+  const task = agent.taskTitle?.trim()
+  return task && task.replace(/\s+/g, ' ') !== agent.title.trim().replace(/\s+/g, ' ') ? task : null
 }
 
 export function nodeStatus(node: TopologyNode): string {

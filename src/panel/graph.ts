@@ -6,6 +6,7 @@ import {
   computeEdgePath,
   formatRelativeTime,
   nodeStatus,
+  distinctTask,
   breadcrumbPath,
   stateLabel,
   type RectBox,
@@ -48,9 +49,13 @@ export function renderGraphView(
     headings.append(heading)
   })
 
+  const hasFocusedSession = graph.columns[2].some(a => a.isFocusedSession)
+
   function renderNode(node: TopologyNode): HTMLButtonElement {
     const selected = selectedId === node.id
-    const focused = node.isFocusedSession || (node.kind === 'workspace' && node.focused)
+    const focused = node.isFocusedSession || (node.kind === 'workspace' && node.focused && !hasFocusedSession)
+    const descendants = graph.childrenById.get(node.id) ?? []
+    const count = descendants.length
     const status = nodeStatus(node)
     const relative = (at: number) => node.updatedAt ? formatRelativeTime(node.updatedAt, at) : ''
     const parent = node.parentId ? graph.nodeById.get(node.parentId) : null
@@ -67,7 +72,7 @@ export function renderGraphView(
     btn.classList.toggle('selected', selected)
     btn.classList.toggle('history', node.isHistoryOnly)
     btn.setAttribute('aria-pressed', String(selected))
-    btn.setAttribute('aria-label', [labels[node.layer], node.title, status, focused ? '当前' : '', parent?.title].filter(Boolean).join('，'))
+    btn.setAttribute('aria-label', [labels[node.layer], node.title, status, focused ? '当前' : '', node.unread ? '未读' : '', parent?.title].filter(Boolean).join('，'))
     btn.tabIndex = selected ? 0 : -1
 
     const title = el('span', 'node-name')
@@ -78,8 +83,17 @@ export function renderGraphView(
       btn.append(mark)
     }
     const row = el('span', 'node-state')
-    const failed = status === '失败'
-    row.append(icon(failed ? 'attention' : node.state), el('span', 'state-text', status))
+    // In execution mode the group already labels ordinary states. Keep
+    // the actual status in the accessible name and tooltip in either mode.
+    const grouped = graph.execution && node.kind === 'agent'
+    const summary = node.project || node.workspace
+    const urgent = node.state === 'working' || node.state === 'attention'
+    if (summary && urgent && count === 1 && descendants[0]?.state === node.state) {
+      // On a single branch the child already names the same status.
+      title.prepend(icon(node.state))
+    } else if (summary ? urgent : !grouped || node.state === 'attention' || status !== stateLabel(node.state)) {
+      row.append(icon(status === '失败' ? 'attention' : node.state), el('span', 'state-text', status))
+    }
     if (node.child) {
       const child = node.child
       const elapsed = el('span', 'child-elapsed')
@@ -87,17 +101,25 @@ export function renderGraphView(
         bindTime(elapsed, now, at => formatDuration((child.settledAt ?? at) - child.startedAt) ?? '')
       }
       row.append(elapsed)
-    } else if (focused) row.append(el('span', 'current-tag', '当前'))
-    else if (node.unread) row.append(el('span', 'current-tag', '未读'))
+    } else if (focused) {
+      row.append(el('span', 'current-tag', '当前'))
+    } else if (node.unread) row.append(el('span', 'current-tag', '未读'))
     else if (node.updatedAt && node.agent && !graph.execution) {
       const time = el('span', 'node-time')
       bindTime(time, now, relative)
       row.append(time)
     }
 
-    const count = graph.childrenById.get(node.id)?.length ?? 0
-    let meta = node.project?.threadGroup ? `${count} agent` : `${count} 工作区`
-    if (node.agent) meta = node.modelLabel ?? node.engineLabel ?? ''
+    let meta = ''
+    if (node.project && count > 1) meta = node.project.threadGroup ? `${count} agent` : `${count} 工作区`
+    if (node.workspace) {
+      if (branch && branch !== node.title) meta = branch
+      else if (count > 1) meta = `${count} agent`
+    }
+    if (node.agent) {
+      const model = node.modelLabel ?? node.engineLabel
+      if (model && node.title !== model && node.title !== model + ' Chat') meta = model
+    }
     if (node.kind === 'agent' && count) {
       const children = node.agent?.subagents ?? []
       const running = children.filter(c => c.state === 'working').length
@@ -107,9 +129,9 @@ export function renderGraphView(
       const time = node.child.startedAt ? formatClockTime(node.child.startedAt).slice(0, 5) : ''
       meta = [time, node.modelLabel].filter(Boolean).join(' · ')
     }
-    if (node.workspace) meta = branch && branch !== node.title ? branch : `${count} agent`
     if (node.project) btn.append(icon(node.project.threadGroup ? 'agent' : 'project'))
-    btn.append(title, row)
+    btn.append(title)
+    if (row.childElementCount) btn.append(row)
     if (graph.execution && node.kind === 'agent' && node.agent) {
       const agent = node.agent
       const path = breadcrumbPath(graph, node.id).slice(0, -1).map(n => n.title)
@@ -129,8 +151,8 @@ export function renderGraphView(
         elapsed.title = '本轮耗时'
       } else if (node.updatedAt) bindTime(elapsed, now, relative)
       btn.append(elapsed)
-      const activity = agent.state === 'working' && turn?.tool ? '当前工具 · ' + turn.tool : agent.taskTitle
-      meta = [activity === node.title ? null : activity, meta].filter(Boolean).join(' · ')
+      const activity = agent.state === 'working' && turn?.tool ? '当前工具 · ' + turn.tool : distinctTask(agent)
+      meta = [activity, meta].filter(Boolean).join(' · ')
     }
     if (meta) {
       const text = el('span', 'node-meta', meta)
@@ -195,6 +217,13 @@ export function renderGraphView(
       const toggle = button(key, 'execution-toggle', (open ? '收起' : '展开') + label, () => toggleState(state, key))
       toggle.setAttribute('aria-expanded', String(open))
       toggle.append(icon(state), el('span', undefined, label), el('span', 'count', String(group.length)))
+      if (!open) {
+        const failures = group.filter(n => nodeStatus(n) === '失败').length
+        const childFailures = group.reduce((sum, n) =>
+          sum + (n.agent?.subagents?.filter(c => c.state === 'failed').length ?? 0), 0)
+        if (failures) toggle.append(el('span', 'child-error', failures + ' 失败'))
+        if (childFailures) toggle.append(el('span', 'child-error', childFailures + ' 子任务失败'))
+      }
       if (!open && group.some(agent => agent.isFocusedSession)) {
         toggle.append(el('span', 'current-tag', '当前'))
       }
