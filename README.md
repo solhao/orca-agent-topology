@@ -4,6 +4,10 @@ A read-only sidebar for [Orca](https://www.onorca.dev). See which agents are wor
 
 **Project → Workspace → agent → subagent** or **No project → agent → subagent**.
 
+![Moonseed's sky-map workspace connects the Draw starfield agent to the selected Place stars subagent, with its work history on the right.](docs/images/agent-topology.webp)
+
+*AI-generated concept using fictional data. The night sky illustrates the task, not an in-panel image preview.*
+
 Orca thread homes are grouped by host without displaying their internal UUID directories. Open local chat tabs are reconciled with verified session records, including background tabs that the host agent list omits. Moving a chat between workspaces keeps its selection and history when its Orca session identity is known. Unverified terminals remain workspace-scoped.
 
 ## Install
