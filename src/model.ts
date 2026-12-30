@@ -13,6 +13,7 @@ import type {
 
 export type NodeFilter = 'all' | 'working' | 'attention' | 'done'
 export interface BuildOptions {
+  execution?: boolean
   filter: NodeFilter
   activeOnly: boolean
   includeHistory: boolean
@@ -61,6 +62,7 @@ export interface TopologyEdge {
 }
 
 export interface TopologyGraph {
+  execution?: boolean
   nodes: TopologyNode[]
   nodeById: Map<string, TopologyNode>
   childrenById: Map<string, TopologyNode[]>
@@ -527,8 +529,18 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
     for (const node of descendants) pushNode(node)
   }
 
-  return { nodes, nodeById, childrenById, columns, edges, hiddenWorkspaceCount, activeOnlyFallback }
+  if (options.execution) {
+    // Keep the original nodes and ancestry for details, but make keyboard
+    // traversal follow the visible priority groups rather than project order.
+    columns[2].sort((a, b) => priorities.indexOf(a.state) - priorities.indexOf(b.state) ||
+      (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || compareStrings(a.id, b.id))
+    columns[3] = columns[2].flatMap(node => childrenById.get(node.id) ?? [])
+  }
+  return { nodes, nodeById, childrenById, columns, edges, hiddenWorkspaceCount, activeOnlyFallback,
+    execution: options.execution }
 }
+
+const priorities = ['attention', 'working', 'done', 'idle', 'history'] as const
 
 export function childStateLabel(state: SubagentRecord['state']): string {
   return { working: '运行中', blocked: '需处理', waiting: '等待中', completed: '已完成',
@@ -567,7 +579,7 @@ export function summarizeChildren(children: readonly SubagentRecord[]) {
     if (c.settledAt !== null) changes.push([c.settledAt, -1])
   }
   let open = 0, peak = 0
-  if (complete) for (const [_, change] of changes.sort((a,b) => a[0] - b[0] || a[1] - b[1])) {
+  if (complete) for (const [_, change] of changes.sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
     open += change
     peak = Math.max(peak, open)
   }
@@ -602,7 +614,7 @@ export function resolveFocusSelection(
   }
   const focusedSessionNode = graph.nodes.find((node) => node.kind === 'agent' && node.isFocusedSession)
   if (focusedSessionNode) return focusedSessionNode.id
-  if (focusedWorkspaceId) {
+  if (focusedWorkspaceId && !graph.execution) {
     const wsNodeId = `workspace:${focusedWorkspaceId}`
     // Activity and ordering do not prove which tab is focused.
     if (graph.nodeById.has(wsNodeId)) return wsNodeId
@@ -618,11 +630,12 @@ export function resolveDefaultSelection(
   focusedWorkspaceId: string | null = null,
   focusedAgentId: string | null = null
 ): string | null {
-  if (previousId && graph.nodeById.has(previousId)) {
+  if (previousId && graph.nodeById.has(previousId) && (!graph.execution || graph.nodeById.get(previousId)?.agent)) {
     return previousId
   }
   const focusedTarget = resolveFocusSelection(graph, focusedWorkspaceId, focusedAgentId)
   if (focusedTarget) return focusedTarget
+  if (graph.execution) return graph.columns[2][0]?.id ?? null
   const focusedAttention = graph.nodes.find(
     (node) => node.kind === 'agent' && node.focused && !node.isHistoryOnly && node.state === 'attention'
   )
@@ -696,7 +709,7 @@ export function computeEdgePath(from: RectBox, to: RectBox, stacked = false): st
 export function navigateGraphKey(graph: TopologyGraph, currentId: string | null, key: string): string | null {
   if (graph.nodes.length === 0) return null
   const current = currentId ? graph.nodeById.get(currentId) : undefined
-  if (!current) return graph.nodes[0]?.id ?? null
+  if (!current) return (graph.execution ? graph.columns[2] : graph.nodes)[0]?.id ?? null
 
   const layerNodes = graph.columns[current.layer]
   const indexInLayer = layerNodes.findIndex((node) => node.id === current.id)
@@ -714,7 +727,7 @@ export function navigateGraphKey(graph: TopologyGraph, currentId: string | null,
     return null
   }
   if (key === 'ArrowLeft') {
-    return current.parentId
+    return graph.execution && current.kind === 'agent' ? null : current.parentId
   }
   if (key === 'ArrowRight') {
     const children = graph.childrenById.get(current.id) ?? []

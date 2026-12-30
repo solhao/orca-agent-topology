@@ -92,7 +92,9 @@ export class AgentDirectory {
     const sessionId = change.sessionId ?? previous?.sessionId ?? null
     const terminalId = change.terminalId ?? previous?.terminalId ?? null
     const id = agentId(workspaceId, sessionId, terminalId, paneKey)
-    const cached = this.current.get(id)
+    const cached = this.current.get(id) ?? (workspaceId && sessionId ?
+      [...this.current.values()].find(a => a.workspaceId === workspaceId &&
+        (a.sessionId === sessionId || a.orcaSessionId === sessionId)) : undefined)
     const rawState = change.mainAgent?.state ?? change.state
     const state = normalizeAgentState(rawState)
     const outcome = change.mainAgent?.outcome ?? null

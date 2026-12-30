@@ -100,6 +100,7 @@ export interface ChatTab {
   worktreeId: string
   session: string
   title: string | null
+  custom?: boolean
 }
 
 export interface ProfileChats {
@@ -126,7 +127,8 @@ export function profileChats(db: DatabaseSync): ProfileChats {
           ? tab.id.slice('structured-agent-session-'.length) : null)
         if (!session || typeof session !== 'string') continue
         const title = [tab.customLabel, tab.label].find(t => typeof t === 'string' && t.trim())
-        tabs.push({ worktreeId, session, title: title ? prefix(title.trim(), 160) : null })
+        tabs.push({ worktreeId, session, title: title ? prefix(title.trim(), 160) : null,
+          custom: typeof tab.customLabel === 'string' && !!tab.customLabel.trim() })
       }
     }
     // Group origin is metadata, not a display name. Older profiles retained

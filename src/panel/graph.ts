@@ -6,6 +6,8 @@ import {
   computeEdgePath,
   formatRelativeTime,
   nodeStatus,
+  breadcrumbPath,
+  stateLabel,
   type RectBox,
   type TopologyGraph,
   type TopologyNode
@@ -30,11 +32,13 @@ export function renderGraphView(
   const branches: { fromId: string; toId: string; kind: 'child'; isHistory: boolean }[] = []
   const headings = el('div', 'graph-headings')
   const hasChildren = graph.columns[3].length > 0
-  view.classList.toggle('with-children', hasChildren)
+  view.classList.toggle('with-children', hasChildren && !graph.execution)
+  view.classList.toggle('execution-view', !!graph.execution)
   const kinds = ['project', 'workspace', 'agent', 'network'] as const
-  const labels = ['项目', '工作区', 'agent', 'subagent']
+  const hasHomes = graph.columns[0].some(n => n.project?.threadGroup)
+  const labels = [hasHomes ? '分组' : '项目', '工作区', 'agent', 'subagent']
 
-  graph.columns.forEach((column, i) => {
+  if (!graph.execution) graph.columns.forEach((column, i) => {
     if (i === 3 && !hasChildren) return
     const count = column.length
     const heading = el('div', 'graph-heading')
@@ -72,8 +76,7 @@ export function renderGraphView(
       btn.append(mark)
     }
     const row = el('span', 'node-state')
-    const failed = node.child?.state === 'failed' || (node.state === 'done' && status === '失败')
-    row.classList.toggle('failed', failed)
+    const failed = status === '失败'
     row.append(icon(failed ? 'attention' : node.state), el('span', 'state-text', status))
     if (node.child) {
       const child = node.child
@@ -84,7 +87,7 @@ export function renderGraphView(
       row.append(elapsed)
     } else if (focused) row.append(el('span', 'current-tag', '当前'))
     else if (node.unread) row.append(el('span', 'current-tag', '未读'))
-    else if (node.updatedAt && node.agent) {
+    else if (node.updatedAt && node.agent && !graph.execution) {
       const time = el('span', 'node-time')
       bindTime(time, now, relative)
       row.append(time)
@@ -103,9 +106,35 @@ export function renderGraphView(
       meta = [time, node.modelLabel].filter(Boolean).join(' · ')
     }
     if (node.workspace) meta = branch && branch !== node.title ? branch : `${count} agent`
-    if (node.project) btn.append(icon('project'))
+    if (node.project) btn.append(icon(node.project.threadGroup ? 'agent' : 'project'))
     btn.append(title, row)
-    if (meta) btn.append(el('span', 'node-meta', meta))
+    if (graph.execution && node.kind === 'agent' && node.agent) {
+      const agent = node.agent
+      const path = breadcrumbPath(graph, node.id).slice(0, -1).map(n => n.title)
+        .filter((title, i, all) => title !== all[i - 1]).join(' / ')
+      const origin = [node.hostBadge, path].filter(Boolean).join(' · ')
+      const context = el('span', 'node-origin', origin)
+      context.title = origin
+      btn.append(context)
+      const elapsed = el('span', 'run-time')
+      const turn = agent.turn
+      const started = agent.state === 'working' && turn?.endedAt === null ? turn.startedAt : agent.stateStartedAt
+      if (started && (agent.state === 'working' || agent.state === 'attention')) {
+        bindTime(elapsed, now, at => formatDuration(at - started) ?? '')
+        elapsed.title = agent.state === 'working' ? '已持续' : '已等待'
+      } else if (turn?.durationMs != null) {
+        elapsed.textContent = formatDuration(turn.durationMs) ?? ''
+        elapsed.title = '本轮耗时'
+      } else if (node.updatedAt) bindTime(elapsed, now, relative)
+      btn.append(elapsed)
+      const activity = agent.state === 'working' && turn?.tool ? '当前工具 · ' + turn.tool : agent.taskTitle
+      meta = [activity === node.title ? null : activity, meta].filter(Boolean).join(' · ')
+    }
+    if (meta) {
+      const text = el('span', 'node-meta', meta)
+      text.title = meta
+      btn.append(text)
+    }
     return btn
   }
 
@@ -147,6 +176,28 @@ export function renderGraphView(
   // Each parent shares a grid row with its own group. Unlike three independent
   // stacks, a busy branch cannot force the next project's edges to cross it.
   const scroll = el('div', 'topo-scroll')
+  if (graph.execution) {
+    const list = el('div', 'execution-list')
+    const groups = new Map<TopologyNode['state'], TopologyNode[]>()
+    for (const agent of graph.columns[2]) {
+      const group = groups.get(agent.state) ?? []
+      group.push(agent)
+      groups.set(agent.state, group)
+    }
+    for (const group of groups.values()) {
+      const state = group[0]!.state
+      const section = el('section', 'execution-group')
+      const heading = el('h3', 'execution-heading')
+      heading.append(icon(state), el('span', undefined, state === 'attention' ? '待处理' : stateLabel(state)),
+        el('span', 'count', String(group.length)))
+      section.append(heading)
+      for (const agent of group) section.append(renderBranch(agent))
+      list.append(section)
+    }
+    scroll.append(list)
+    view.append(scroll)
+    return { view, disconnect() {} }
+  }
   const canvas = el('div', 'topo-canvas')
   const svg = svgEl('svg', 'topo-edges')
   svg.setAttribute('aria-hidden', 'true')

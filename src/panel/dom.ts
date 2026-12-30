@@ -31,6 +31,7 @@ const paths = {
   back: 'M20 12H4m7-7-7 7 7 7',
   next: 'M9 5l7 7-7 7',
   down: 'M12 4v16m-7-7 7 7 7-7',
+  list: 'M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11',
   network: 'M5 4a3 3 0 1 1 0 6 3 3 0 1 1 0-6 M19 4a3 3 0 1 1 0 6 3 3 0 1 1 0-6 M19 15a3 3 0 1 1 0 6 3 3 0 1 1 0-6 M8 7h8 M5 10v4q0 4 4 4h7'
 }
 
@@ -38,6 +39,16 @@ export function icon(name: keyof typeof paths): SVGSVGElement {
   const svg = svgEl('svg', `icon icon-${name}`)
   svg.setAttribute('viewBox', '0 0 24 24')
   svg.setAttribute('aria-hidden', 'true')
+  if (name === 'working') {
+    for (const x of [4, 12, 20]) {
+      const dot = svgEl('circle')
+      dot.setAttribute('cx', String(x))
+      dot.setAttribute('cy', '12')
+      dot.setAttribute('r', '3')
+      svg.append(dot)
+    }
+    return svg
+  }
   const path = svgEl('path')
   path.setAttribute('d', paths[name])
   svg.append(path)

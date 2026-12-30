@@ -553,8 +553,9 @@ export function activateWithFocus(
       // A temporary metadata failure must not change the selected journal
       // identity and cause the panel to discard its cached messages.
       for (const agent of agents) {
+        if (!agent.sessionId) continue
         const previous = latest?.agents.find(a => a.sessionId === agent.sessionId && a.workspaceId === agent.workspaceId)
-        if (!agent.sessionId || previous?.sessionId !== agent.sessionId || agent.orcaSessionId) continue
+        if (!previous || (agent.orcaSessionId && previous.orcaSessionId !== agent.orcaSessionId)) continue
         agent.id = previous.id
         agent.orcaSessionId = previous.orcaSessionId
         agent.modelName = previous.modelName

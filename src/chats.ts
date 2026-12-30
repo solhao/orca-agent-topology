@@ -22,11 +22,17 @@ function chatId(session: string): string {
   return JSON.stringify(['chat', 'local', session])
 }
 
+function chatTitle({ tab, meta }: Binding): string | null {
+  if (tab.custom) return tab.title
+  // A native chat may still carry its launch label after Orca named it.
+  return meta.name ?? tab.title
+}
+
 function openAgent({ tab, ws, meta }: Binding, now: number): AgentRecord {
   const turn = meta.turn
   return {
     id: chatId(tab.session), tabState: true, workspaceId: ws.id, projectId: ws.projectId, agentKind: meta.provider,
-    title: tab.title ?? meta.name ?? meta.lastPrompt ?? '新会话',
+    title: chatTitle({ tab, ws, meta }) ?? meta.lastPrompt ?? '新会话',
     sessionId: meta.nativeSessionId ?? tab.session, orcaSessionId: tab.session,
     modelName: meta.modelName, effort: meta.effort, branch: ws.branch,
     state: turn?.state ?? 'idle', rawState: turn?.state ?? null, outcome: turn?.outcome ?? null,
@@ -52,8 +58,30 @@ export function bindChats(
     if (ws) open.set(tab.session, { tab, ws, meta })
   }
 
+  // An open chat can also arrive as a bare status row (no session,
+  // terminal or task). Suppress only a one-to-one duplicate projection;
+  // never use a timestamp to assign an identity, focus or journal access.
+  const stamp = (ws: string, provider: string, state: string, at: number) =>
+    JSON.stringify([ws, provider, state, at])
+  const projections = new Map<string, Binding | null>()
+  for (const binding of open.values()) {
+    const { provider, turn } = binding.meta
+    if (!provider || !turn || turn.at <= 0) continue
+    const key = stamp(binding.ws.id, provider, turn.state, turn.at)
+    projections.set(key, projections.has(key) ? null : binding)
+  }
+  const duplicates = new Map<string, AgentRecord | null>()
+  for (const a of agents) {
+    if (a.sessionId || a.orcaSessionId || a.terminalId || a.taskTitle || !a.agentKind || !a.rawState || !a.stateStartedAt) continue
+    const key = stamp(a.workspaceId, a.agentKind, a.rawState, a.stateStartedAt)
+    const binding = projections.get(key)
+    if (!binding || (a.paneKey && !a.paneKey.startsWith('structured-agent-session-' + binding.tab.session + ':'))) continue
+    duplicates.set(key, duplicates.has(key) ? null : a)
+  }
+  const shadows = new Set(duplicates.values())
   const result = new Map<string, AgentRecord>()
   for (const agent of agents) {
+    if (shadows.has(agent)) continue
     const key = agent.orcaSessionId ?? agent.sessionId
     const meta = key ? metadata.get(key) : undefined
     if (!meta || (agent.orcaSessionId && agent.orcaSessionId !== meta.orcaSessionId)) {
@@ -77,7 +105,7 @@ export function bindChats(
     if (meta.location) agent.id = chatId(meta.orcaSessionId)
     if (binding) {
       const chat = openAgent(binding, now)
-      agent.title = binding.tab.title ?? meta.name ?? agent.title
+      agent.title = chatTitle(binding) ?? agent.title
       if (agent.isHistoryOnly || (!agent.rawState && chat.rawState) ||
           (chat.stateStartedAt !== null && chat.stateStartedAt > (agent.stateStartedAt ?? 0) && agent.state !== 'attention')) {
         agent.tabState = true

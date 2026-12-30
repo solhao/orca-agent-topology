@@ -16,6 +16,13 @@ orca plugin install solhao/orca-agent-topology
 
 Review the requested access in Orca, then open the plugin in the right sidebar. The panel uses Chinese labels.
 
+## Choose a view
+
+- **拓扑 (Topology)** keeps projects and workspaces visible. No-project chats connect directly to a host-specific group.
+- **全局执行 (Global execution)** lists parent sessions across workspaces, with attention first, then working, ended, idle and historical sessions. Each group is ordered by recent activity. The first line shows the session title, followed by its origin and available execution metadata. Child timelines stay under their own parent.
+
+Switching views keeps the selected conversation, status filter, history setting and expanded child groups. Click an ancestor in the detail breadcrumb to return to its topology. The moving dots respect reduced-motion settings.
+
 ## Explore the graph
 
 - **Follow the active conversation.** Switching tabs or workspaces moves the highlight. When a tab is still loading, only the workspace path is highlighted. Selecting the workspace yourself highlights all its agents. A green path shows your selection; the current-session marker identifies Orca's focus. Turn off focus following to keep inspecting another branch.
@@ -40,7 +47,7 @@ The graph uses a fourth column for subagents when there is room, or nests their 
 
 The panel listens for workspace, agent, and local journal changes. While visible, it checks focus and missed updates every 1.5 seconds and reconciles the graph after 15 seconds without a full scan. A manual refresh requests a new scan even if another is in progress.
 
-Each scan prioritizes the current workspace and covers up to 48 workspaces. Regular history includes up to 40 conversations, at most five per workspace. The local journal can supply up to 40 additional parent conversations with subagents. Removed workspaces appear only in history when their project can still be identified. The plugin never recreates them on disk.
+Each host agent scan prioritizes the current workspace and covers up to 48 workspaces. Verified local chat tabs are reconciled separately. An open tab with no known turn is idle, not a completed task. Regular history includes up to 40 conversations, at most five per workspace. The local journal can supply up to 40 additional parent conversations with subagents. Removed workspaces appear only in history when their project can still be identified. The plugin never recreates them on disk.
 
 Parent details show the latest 60 visible messages. Subagent history loads 60 entries at a time. Long entries are marked when truncated at 2,400 UTF-16 code units.
 

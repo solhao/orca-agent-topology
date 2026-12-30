@@ -40,6 +40,7 @@ const state = {
   detailOpen: false,
   filter: 'all' as NodeFilter,
   activeOnly: true,
+  execution: false,
   includeHistory: false,
   followFocus: true,
   explicitWorkspace: false,
@@ -243,6 +244,7 @@ function renderDetailOnly(): void {
 
 function selectNode(id: string, inspect: boolean, explicit = true): void {
   const node = currentGraph?.nodeById.get(id)
+  if (node && !node.agent) state.execution = false
   state.explicitWorkspace = explicit && (node?.kind === 'workspace' || node?.project?.threadGroup === true)
   state.selectedId = id
   if (inspect && !split.matches) state.detailOpen = true
@@ -332,7 +334,8 @@ function renderTopBar(snapshot: TopologySnapshot | null, graph: TopologyGraph | 
     locate.disabled = !snapshot || !graph || !resolveFocusSelection(graph, snapshot.focusedWorkspaceId, snapshot.focusedAgentId)
   }
   locate.append(icon('locate'))
-  controls.append(active, history, follow)
+  if (!state.execution) controls.append(active)
+  controls.append(history, follow)
   const refresh = button('refresh', 'icon-btn', '立即刷新（R）', () => void snapshots.refresh(true))
   if (snapshot) refresh.title += ` · 上次更新 ${formatClockTime(snapshot.generatedAt)}`
   refresh.setAttribute('aria-label', '刷新')
@@ -619,7 +622,7 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
     const stats = summarizeChildren(children)
     const line = el('div', 'run-summary')
     line.append(el('strong', undefined, children.length + ' subagent'))
-    for (const [key, label] of [['working','运行中'],['waiting','待处理'],['ended','已结束'],['unknown','未知']] as const) {
+    for (const [key, label] of [['working', '运行中'], ['waiting', '待处理'], ['ended', '已结束'], ['unknown', '未知']] as const) {
       if (stats[key]) line.append(el('span', key, label + ' ' + stats[key]))
     }
     if (stats.failed) {
@@ -789,17 +792,46 @@ function renderFooter(snapshot: TopologySnapshot | null, now: number): HTMLEleme
 
 function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
   const pane = el('section', 'topo-pane')
-  pane.setAttribute('aria-label', '项目与 agent 拓扑')
+  pane.setAttribute('aria-label', state.execution ? '全局执行' : '项目与 agent 拓扑')
+  const modes = el('div', 'view-bar')
+  const switcher = el('div', 'view-switch')
+  switcher.setAttribute('role', 'group')
+  switcher.setAttribute('aria-label', '查看方式')
+  for (const [key, label] of [['topology','拓扑'],['execution','全局执行']] as const) {
+    const execution = key === 'execution'
+    const option = button(key, 'view-option', execution ? '按执行状态跨项目查看会话' : '按项目与工作区查看会话', () => {
+      if (state.execution === execution) return
+      state.execution = execution
+      render({ reveal: true, focusKey: key })
+    })
+    option.setAttribute('aria-pressed', String(state.execution === execution))
+    option.append(icon(execution ? 'list' : 'network'), el('span', undefined, label))
+    switcher.append(option)
+  }
+  modes.append(switcher)
+  if (graph) {
+    const active = graph.columns[3].filter(n => n.state === 'working').length
+    const counts = el('span', 'view-total')
+    counts.append(el('span', undefined, graph.columns[2].length + ' agent'))
+    if (graph.columns[3].length) {
+      counts.append(el('span', undefined, 'subagent ' + active + '/' + graph.columns[3].length + ' 运行中'))
+    }
+    counts.title = '当前视图主会话数 · 运行中 subagent / 全部 subagent'
+    modes.append(counts)
+  }
+  pane.append(modes)
   if (!graph) {
     pane.append(state.error
       ? emptyState('无法读取 agent 实况', state.error, '重新加载', () => void snapshots.refresh(true))
       : emptyState('正在汇总工作区与 agent 状态…', '首次加载需要读取各工作区的会话信息。'))
-  } else if (!graph.nodes.length) {
+  } else if (!graph.nodes.length || (state.execution && !graph.columns[2].length)) {
     if (state.filter !== 'all') {
       pane.append(emptyState('没有匹配的 agent', '当前状态下没有可显示的 agent。', '清除筛选', () => {
         state.filter = 'all'
         render({ reveal: true, follow: state.followFocus })
       }))
+    } else if (state.execution) {
+      pane.append(emptyState('暂无执行记录', '发起一次聊天，或开启「含历史」查看过往会话。'))
     } else if (state.activeOnly && state.snapshot?.projects.some(project => !project.hidden)) {
       pane.append(emptyState('暂无活跃工作区', '查看所有项目，或在 Orca 中开始会话。', '显示全部项目', () => {
         state.activeOnly = false
@@ -809,7 +841,7 @@ function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
       pane.append(emptyState('暂无会话', '在 Orca 中发起聊天或打开工作区后，agent 会自动出现在这里。'))
     }
   } else {
-    if (graph.activeOnlyFallback) pane.append(el('div', 'notice', '暂无活跃工作区，已显示全部工作区'))
+    if (!state.execution && graph.activeOnlyFallback) pane.append(el('div', 'notice', '暂无活跃工作区，已显示全部工作区'))
     const { view, disconnect } = renderGraphView(graph, state.selectedId, now, id => selectNode(id, true),
       state.expandedGroups, (key, open, parent, selected) => {
         if (open) state.expandedGroups.add(key)
