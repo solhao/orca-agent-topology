@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs'
 import { homedir, platform } from 'node:os'
 import { join } from 'node:path'
@@ -117,15 +118,13 @@ export function profileChats(db: DatabaseSync): ProfileChats {
       WHERE domain = 'workspaceSession' AND part_key LIKE '["unifiedTabs",%'`).all()
     for (const row of rows) {
       const worktreeId = parseJson<unknown[]>(row.part_key)?.[1]
-      const items = parseJson<Array<{ contentType?: string; entityId?: string; id?: string;
-        worktreeId?: string; executionHostId?: string; customLabel?: string; label?: string }>>(row.payload)
+      const items = parseJson<ProfileTab[]>(row.payload)
       if (typeof worktreeId !== 'string' || !Array.isArray(items)) continue
       for (const tab of items) {
         if (tab?.contentType !== 'agent-session' || (tab.executionHostId && tab.executionHostId !== 'local') ||
           (tab.worktreeId && tab.worktreeId !== worktreeId)) continue
-        const session = tab.entityId || (typeof tab.id === 'string' && tab.id.startsWith('structured-agent-session-')
-          ? tab.id.slice('structured-agent-session-'.length) : null)
-        if (!session || typeof session !== 'string') continue
+        const session = chatSession(tab)
+        if (!session) continue
         const title = [tab.customLabel, tab.label].find(t => typeof t === 'string' && t.trim())
         tabs.push({ worktreeId, session, title: title ? prefix(title.trim(), 160) : null,
           custom: typeof tab.customLabel === 'string' && !!tab.customLabel.trim() })
@@ -153,11 +152,71 @@ export async function readLocalChats(): Promise<ProfileChats> {
   return (path && await readDatabase(path, profileChats)) || { tabs: [], homes: new Set() }
 }
 
-export async function readLocalActiveFocus(): Promise<LocalFocusInfo | null> {
+interface ProfileTab {
+  id?: string
+  entityId?: string
+  groupId?: string
+  worktreeId?: string
+  executionHostId?: string
+  contentType?: string
+  label?: string | null
+  customLabel?: string | null
+  createdAt?: number
+}
+
+function chatSession(tab: ProfileTab): string | null {
+  if (tab.contentType !== 'agent-session') return null
+  return (typeof tab.entityId === 'string' && tab.entityId) ||
+    (typeof tab.id === 'string' && tab.id.startsWith('structured-agent-session-') ? tab.id.slice('structured-agent-session-'.length) || null : null)
+}
+
+// Store only opaque matching keys. A saved key is never a journal lookup
+// key: the current profile must independently supply the matching front tab.
+function fingerprint(...values: unknown[]): string {
+  return createHash('sha256').update(JSON.stringify(values)).digest('hex')
+}
+
+export class SplitFocus {
+  private readonly entries = new Map<string, string>()
+  private readonly changed: () => void
+
+  constructor(changed: () => void = () => {}) {
+    this.changed = changed
+  }
+
+  restore(saved: unknown): void {
+    if (!Array.isArray(saved)) return
+    for (const row of saved.slice(-128)) {
+      if (Array.isArray(row) && row.length === 2 && row.every(s => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s))) {
+        this.entries.set(row[0], row[1])
+      }
+    }
+  }
+
+  snapshot(): string[][] { return [...this.entries] }
+
+  resolve(profile: string, workspace: string, active: ProfileTab | undefined, visible: ProfileTab[]): ProfileTab | undefined {
+    const scope = fingerprint(profile, workspace)
+    const identity = (t: ProfileTab) => fingerprint(scope, t.id, chatSession(t), t.createdAt)
+    const previous = this.entries.get(scope)
+    const explicit = active && visible.includes(active) ? active : undefined
+    const remembered = !explicit && previous ? visible.find(t => identity(t) === previous) : undefined
+    const next = explicit ? identity(explicit) : remembered ? previous : undefined
+    if (next !== previous) {
+      this.entries.delete(scope)
+      if (next) this.entries.set(scope, next)
+      if (this.entries.size > 128) this.entries.delete(this.entries.keys().next().value!)
+      this.changed()
+    }
+    return remembered
+  }
+}
+
+export async function readLocalActiveFocus(memory?: SplitFocus): Promise<LocalFocusInfo | null> {
   const dataDir = resolveOrcaDataDir()
   if (!dataDir) return null
   const profileDbPath = join(resolveActiveProfileDir(dataDir), 'profile-state.db')
-  const focus = await readDatabase(profileDbPath, readProfileFocus).catch(() => null)
+  const focus = await readDatabase(profileDbPath, db => readProfileFocus(db, memory, profileDbPath)).catch(() => null)
   if (focus?.orcaSessionId) {
     await readDatabase(join(dataDir, 'agent-session-domain.db'), db => {
       const row = db.prepare('SELECT adopted_native_id, record_json FROM agent_session_records WHERE session_id = ?').get(focus.orcaSessionId)
@@ -178,17 +237,17 @@ export async function readLocalActiveFocus(): Promise<LocalFocusInfo | null> {
   return focus
 }
 
-export function readProfileFocus(db: DatabaseSync): LocalFocusInfo | null {
+export function readProfileFocus(db: DatabaseSync, memory?: SplitFocus, profile = ''): LocalFocusInfo | null {
   // Workspace, group and tab are separate rows. Never mix two commits.
   db.exec('BEGIN')
   try {
-    return readActiveTab(db)
+    return readActiveTab(db, memory, profile)
   } finally {
     db.exec('ROLLBACK')
   }
 }
 
-function readActiveTab(db: DatabaseSync): LocalFocusInfo | null {
+function readActiveTab(db: DatabaseSync, memory: SplitFocus | undefined, profile: string): LocalFocusInfo | null {
   let orcaSessionId: string | null = null
   let terminalId: string | null = null
   let tabLabel: string | null = null
@@ -214,51 +273,37 @@ function readActiveTab(db: DatabaseSync): LocalFocusInfo | null {
     activeTabId = parseJson<string>(fallbackTabRow?.payload)
   }
 
-  if (activeTabId) {
-    const tabsRow = partStmt.get(JSON.stringify(['unifiedTabs', worktreeId]))
-    const tabs =
-      parseJson<
-        Array<{
-          id?: string
-          entityId?: string
-          groupId?: string
-          worktreeId?: string
-          executionHostId?: string
-          contentType?: string
-          label?: string | null
-          customLabel?: string | null
-        }>
-      >(tabsRow?.payload) ?? []
-    let tab = tabs.find(item => item.id === activeTabId)
-    // An editor or browser can take keyboard focus without replacing the
-    // conversation displayed in another split. Only that split's front tab
-    // counts; background tabs, recent activity and titles are not evidence.
-    if (tab?.contentType === 'editor' || tab?.contentType === 'browser') {
-      const visible = groups.flatMap(group => {
-        if (!group.id || group === activeGroup || !group.activeTabId ||
-            (group.worktreeId && group.worktreeId !== worktreeId)) return []
-        return tabs.filter(t => t.id === group.activeTabId && t.contentType === 'agent-session' &&
-          (!t.groupId || t.groupId === group.id) && (!t.worktreeId || t.worktreeId === worktreeId))
-      })
-      const only = visible.length === 1 ? visible[0] : undefined
-      if (only?.id) {
-        tab = only
-        activeTabId = only.id
-      }
+  const tabsRow = partStmt.get(JSON.stringify(['unifiedTabs', worktreeId]))
+  const tabs = parseJson<ProfileTab[]>(tabsRow?.payload)
+  if (Array.isArray(tabs)) {
+    const local = (t: ProfileTab) => (!t.executionHostId || t.executionHostId === 'local') &&
+      (!t.worktreeId || t.worktreeId === worktreeId)
+    const active = tabs.find(t => t.id === activeTabId)
+    const visible = groups.flatMap(group => {
+      if (!group.id || !group.activeTabId || (group.worktreeId && group.worktreeId !== worktreeId)) return []
+      return tabs.filter(t => t.id === group.activeTabId && t.contentType === 'agent-session' &&
+        (!t.groupId || t.groupId === group.id) && local(t) && chatSession(t))
+    })
+    // Only a directly focused chat updates the preference. Following the
+    // sole visible chat from an editor must not manufacture a preference.
+    const direct = activeGroup?.activeTabId === active?.id ? active : undefined
+    const remembered = memory?.resolve(profile, worktreeId, direct, visible)
+    if (active && !local(active)) return null
+    let tab = active
+    if (active?.contentType === 'editor' || active?.contentType === 'browser') {
+      tab = remembered ?? (visible.length === 1 ? visible[0] : active)
     }
-    if ((tab?.executionHostId && tab.executionHostId !== 'local') ||
-        (tab?.worktreeId && tab.worktreeId !== worktreeId)) return null
-    tabLabel = (tab?.customLabel ?? tab?.label ?? null) || null
-
-    if (tab?.contentType === 'agent-session' || activeTabId.startsWith('structured-agent-session-')) {
-      orcaSessionId =
-        (typeof tab?.entityId === 'string' && tab.entityId) ||
-        (activeTabId.startsWith('structured-agent-session-')
-          ? activeTabId.slice('structured-agent-session-'.length)
-          : null)
-    } else if (tab?.contentType === 'terminal') {
-      terminalId = (typeof tab.entityId === 'string' && tab.entityId) || activeTabId
+    // A removed tab can linger in tabGroups for one more commit. Never
+    // recreate that chat from the stale tab id or from its journal record.
+    activeTabId = tab?.id ?? null
+    if (tab) {
+      tabLabel = (tab.customLabel ?? tab.label ?? null) || null
+      orcaSessionId = chatSession(tab)
+      if (tab.contentType === 'terminal') terminalId = tab.entityId || activeTabId
     }
+  } else {
+    if (!tabsRow) memory?.resolve(profile, worktreeId, undefined, [])
+    activeTabId = null
   }
   return { worktreeId, activeTabId, orcaSessionId, nativeSessionId: null, terminalId, tabLabel }
 }

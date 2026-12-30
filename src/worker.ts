@@ -3,6 +3,7 @@ import { bindChats, isThreadHome } from './chats.ts'
 import type { Disposable, HostCallError, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   focusSignature,
+  SplitFocus,
   readLocalActiveFocus,
   readLocalChats,
   readSessionDetail,
@@ -25,6 +26,7 @@ import type {
 } from './protocol.ts'
 import './protocol.ts'
 
+const FOCUS_STORAGE_KEY = 'split-focus.v1'
 const TIMELINE_STORAGE_KEY = 'timeline.v1'
 const MAX_TIMELINE_EVENTS = 240
 const MAX_WORKSPACES_FOR_AGENT_SCAN = 48
@@ -128,7 +130,7 @@ export default function activate(orca: OrcaWorkerApi) {
 
 export function activateWithFocus(
   orca: OrcaWorkerApi,
-  readFocus: typeof readLocalActiveFocus,
+  readFocusSource: typeof readLocalActiveFocus,
   readChats = readLocalChats
 ) {
   const disposables: Disposable[] = []
@@ -143,10 +145,18 @@ export function activateWithFocus(
   let inventoryTimer: ReturnType<typeof setTimeout> | null = null
   let focusCheckTimer: ReturnType<typeof setTimeout> | null = null
   let snapshotInFlight: Promise<TopologySnapshot> | null = null
+  let disposed = false
   let timelineDirty = false
+  let focusDirty = false
+  let focusStorageAvailable = false
+  const memory = new SplitFocus(() => {
+    if (disposed) return
+    focusDirty = true
+    schedulePersist()
+  })
+  const readFocus = () => readFocusSource(memory)
   let storageAvailable = false
   let pushAfterScan = false
-  let disposed = false
   let saving = Promise.resolve()
   let lastFocusSig = ''
   let lastTabsSig = ''
@@ -168,6 +178,11 @@ export function activateWithFocus(
     } else {
       orca.panels.post('topology.updated', payload)
     }
+  }
+
+  async function inventoryChanged(): Promise<boolean> {
+    const inventory = await readChats().catch(() => null)
+    return !!inventory && JSON.stringify([inventory.tabs, [...inventory.homes]]) !== lastTabsSig
   }
 
   async function checkFocus(): Promise<void> {
@@ -251,12 +266,29 @@ export function activateWithFocus(
     } catch (error) {
       orca.log(`failed to load stored timeline: ${errorCodeOf(error)}`)
     }
+    if (process.env.ORCA_AGENT_TOPOLOGY_DISABLE_LOCAL_DB === '1') return
+    try {
+      memory.restore(await orca.storage.get(FOCUS_STORAGE_KEY))
+      focusStorageAvailable = true
+    } catch (error) {
+      orca.log(`failed to load split focus: ${errorCodeOf(error)}`)
+    }
   })()
 
-  function flushTimeline(): Promise<void> {
+  function flushStorage(): Promise<void> {
     saving = saving.then(async () => {
       await storageReady
-      if (!storageAvailable || !timelineDirty || !orca.host.has('storage.set')) return
+      if (!orca.host.has('storage.set')) return
+      if (focusStorageAvailable && focusDirty) {
+        focusDirty = false
+        try {
+          await orca.storage.set(FOCUS_STORAGE_KEY, memory.snapshot())
+        } catch (error) {
+          focusDirty = true
+          orca.log(`failed to persist split focus: ${errorCodeOf(error)}`)
+        }
+      }
+      if (!storageAvailable || !timelineDirty) return
       timelineDirty = false
       try {
         await orca.storage.set(TIMELINE_STORAGE_KEY, timeline.map(event => ({ ...event })))
@@ -269,11 +301,10 @@ export function activateWithFocus(
   }
 
   function schedulePersist(): void {
-    timelineDirty = true
     if (persistTimer) return
     persistTimer = setTimeout(() => {
       persistTimer = null
-      void flushTimeline()
+      void flushStorage()
     }, 500)
   }
 
@@ -658,6 +689,19 @@ export function activateWithFocus(
     orca.panels.handle('topology.sync', async ({ since }) => {
       if (!latest || Date.now() - lastScanAt >= 15_000) return buildSnapshot()
       await checkFocus()
+      // A background close may not change the focused tab. If the file
+      // watcher missed it, reconcile on the visible panel's next probe.
+      if (!snapshotInFlight && await inventoryChanged()) {
+        // Consume any pending push here so the caller and other panels
+        // get the same fresh inventory rather than two successive scans.
+        if (pushTimer) {
+          clearTimeout(pushTimer)
+          pushTimer = null
+        }
+        const refreshed = await buildSnapshot()
+        broadcast(refreshed)
+        return refreshed
+      }
       await checkExecution().catch(() => {}) // Full scans surface persistent journal errors.
       return latest.generatedAt > since ? latest : null
     })
@@ -687,6 +731,7 @@ export function activateWithFocus(
       if (event) {
         timeline.push(event)
         if (timeline.length > MAX_TIMELINE_EVENTS) timeline.shift()
+        timelineDirty = true
         schedulePersist()
         schedulePush()
       }
@@ -732,9 +777,9 @@ export function activateWithFocus(
       }, 50)
       if (!inventoryTimer) inventoryTimer = setTimeout(() => {
         inventoryTimer = null
-        void readChats().then(({ tabs, homes }) => {
-          if (!disposed && JSON.stringify([tabs, [...homes]]) !== lastTabsSig) schedulePush()
-        }).catch(() => {})
+        void inventoryChanged().then(changed => {
+          if (changed) schedulePush()
+        })
       }, 300)
     })
   )
@@ -758,7 +803,7 @@ export function activateWithFocus(
     for (const item of disposables) {
       item.dispose()
     }
-    await flushTimeline()
+    await flushStorage()
   }
 }
 
