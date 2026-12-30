@@ -479,13 +479,9 @@ function emptyState(title: string, explanation: string, label?: string, action?:
   return empty
 }
 
-function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now: number): HTMLElement {
-  const pane = el('section', 'detail-pane')
-  pane.setAttribute('aria-label', '只读实况详情')
-  const selected = graph.nodeById.get(state.selectedId!)!
+function renderDetailHeader(graph: TopologyGraph, selected: TopologyNode, now: number): HTMLElement {
   const child = selected.child
   const detail = details.current?.detail
-  const detailFailed = details.current?.failed
   const header = el('div', 'detail-header')
 
   // Breadcrumb: show only ancestor chain (deduplicated when folder workspace == project name)
@@ -655,7 +651,17 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
     header.append(taskBox)
   }
 
-  pane.append(header)
+  return header
+}
+
+function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now: number): HTMLElement {
+  const pane = el('section', 'detail-pane')
+  pane.setAttribute('aria-label', '只读实况详情')
+  const selected = graph.nodeById.get(state.selectedId!)!
+  const child = selected.child
+  const detail = details.current?.detail
+  const detailFailed = details.current?.failed
+  pane.append(renderDetailHeader(graph, selected, now))
 
   const scrollWrap = el('div', 'timeline-wrap')
   const timelineScroll = el('div', 'timeline-scroll')
@@ -832,7 +838,7 @@ function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
         else state.openStates.add(status)
         render({ focusKey: key })
         rootEl.querySelector(`[data-key="${key}"]`)?.scrollIntoView({ block: 'nearest' })
-      })
+      }, id => currentGraph?.nodeById.get(id)?.updatedAt ?? null)
     disconnectGraph = disconnect
     pane.append(view)
   }
@@ -925,6 +931,54 @@ function focusChanged(snapshot: TopologySnapshot): boolean {
     snapshot.focusedWorkspaceId !== state.snapshot?.focusedWorkspaceId
 }
 
+// Status events and periodic scans produce new timestamps even with no
+// visible changes. Compare only graph inputs, not the 240-event timeline
+// or detail-only counters. A tool change matters on execution cards only.
+function topologyKey(snapshot: TopologySnapshot): string {
+  return JSON.stringify([
+    snapshot.focusedWorkspaceId, snapshot.focusedAgentId, snapshot.counts, snapshot.warnings,
+    snapshot.projects, snapshot.workspaces.map(({ lastActivityAt, ...ws }) => ws),
+    snapshot.agents.map(a => [
+      a.id, a.workspaceId, a.projectId, a.sessionId, a.orcaSessionId, a.isFocusedSession,
+      a.title, a.agentKind, a.modelName, a.latestSummary, a.branch, a.taskTitle,
+      a.state, a.rawState, a.outcome, a.firstSeenAt, a.isLive, a.isHistoryOnly,
+      a.turn?.outcome, a.subagents, state.execution
+        ? [a.updatedAt, a.turn, a.stateStartedAt] : Boolean(a.updatedAt ?? a.stateStartedAt)
+    ])
+  ])
+}
+
+function updateStableView(previous: TopologySnapshot, snapshot: TopologySnapshot): void {
+  const before = selectedAgent()
+  const oldActivity = currentGraph?.nodeById.get(state.selectedId ?? '')?.workspace?.lastActivityAt
+  // Keep the mounted controls, SVG, scroll position and keyboard focus.
+  // Later clicks must still see the latest metadata and event timeline.
+  currentGraph = buildTopologyGraph(snapshot, state)
+  const refresh = rootEl.querySelector<HTMLButtonElement>('[data-key="refresh"]')
+  if (refresh) refresh.title = `立即刷新（R） · 上次更新 ${formatClockTime(snapshot.generatedAt)}`
+  if (!rootEl.querySelector('.detail-pane')) return
+  const agent = selectedAgent()
+  if (!agent) {
+    if (oldActivity !== currentGraph.nodeById.get(state.selectedId ?? '')?.workspace?.lastActivityAt ||
+        JSON.stringify(previous.timeline) !== JSON.stringify(snapshot.timeline)) renderDetailOnly()
+    return
+  }
+  const updated = before?.totalTokens !== agent.totalTokens || before?.effort !== agent.effort ||
+    before?.stateStartedAt !== agent.stateStartedAt || JSON.stringify(before?.turn) !== JSON.stringify(agent.turn)
+  const header = rootEl.querySelector('.detail-header')
+  const selected = currentGraph.nodeById.get(state.selectedId!)
+  if (updated && header && selected && !selected.child) {
+    const key = header.contains(document.activeElement) ? activeKey() : undefined
+    const top = header.scrollTop
+    const replacement = renderDetailHeader(currentGraph, selected, Date.now())
+    header.replaceWith(replacement)
+    replacement.scrollTop = top
+    restoreFocus(key)
+  }
+  if (state.refreshing || details.current?.failed || before?.messageCount !== agent.messageCount ||
+      before?.turn?.endedAt !== agent.turn?.endedAt) void details.refresh(state.refreshing)
+}
+
 function applyIncomingSnapshot(snapshot: TopologySnapshot | Error): void {
   if (snapshot instanceof Error) {
     state.error = state.snapshot ? '更新失败' : '暂时无法读取拓扑，请稍后重试。'
@@ -932,8 +986,13 @@ function applyIncomingSnapshot(snapshot: TopologySnapshot | Error): void {
     return
   }
   lastContact = performance.now()
+  const previous = state.snapshot
   const follow = state.followFocus && focusChanged(snapshot)
   state.snapshot = snapshot
+  if (previous && currentGraph && !follow && !state.error && topologyKey(previous) === topologyKey(snapshot)) {
+    updateStableView(previous, snapshot)
+    return
+  }
   state.error = null
   render({ follow, reveal: follow, sync: true })
 }
@@ -1029,6 +1088,13 @@ function bootstrap(): void {
       void details.refresh()
     }
   }, 3_500)
+  // A last reply may reach the journal after the final status update.
+  setInterval(() => {
+    const node = currentGraph?.nodeById.get(state.selectedId ?? '')
+    if (visible() && node?.agent && node.state !== 'working' && node.state !== 'attention') {
+      void details.refresh()
+    }
+  }, 15_000)
   setInterval(() => {
     if (!visible() || !state.snapshot || hasActiveTextSelection()) return
     // Two missed full scans: warn only while data cannot be confirmed.

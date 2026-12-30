@@ -29,7 +29,7 @@ Switching views keeps the selected conversation, status filter, history setting 
 
 ## Explore the graph
 
-- **Follow the active conversation.** Switching tabs or workspaces moves the highlight. When a tab is still loading, only the workspace path is highlighted. Selecting the workspace yourself highlights all its agents. A green path shows your selection; the current-session marker identifies Orca's focus. Turn off focus following to keep inspecting another branch.
+- **Follow the active conversation.** Switching chats or workspaces moves the highlight. When you focus an editor or browser in a split, the panel follows the only chat visible in another pane of that workspace. It never picks among multiple visible chats by activity or title. When a tab is still loading, only the workspace path is highlighted. Selecting the workspace yourself highlights all its agents. A green path shows your selection; the current-session marker identifies Orca's focus. Turn off focus following to keep inspecting another branch.
 - **Hide idle branches.** In topology, “仅看活跃” hides idle sessions and empty workspaces while retaining finished turns, focus, unread workspaces and active subagents. Unread status is workspace-wide. Turn it off for all open sessions. Global execution keeps its own collapsible groups.
 - **Filter by status.** Select a status to show matching agents and their ancestors. Select it again to clear the filter. With no status filter, enable history to see closed conversations and previously active workspaces.
 - **Inspect a subagent.** Active and waiting subagents appear individually in start-time order. Consecutive finished entries collapse into a group that flags failures. Expand a group and select a node to read its replies, tool names, outcomes, and durations. A resumed subagent reappears as a separate node.
@@ -50,7 +50,7 @@ The graph uses a fourth column for subagents when there is room, or nests their 
 
 ## Updates and history
 
-The panel listens for workspace, agent, and local journal changes. While visible, it checks focus and missed updates every 1.5 seconds and reconciles the graph after 15 seconds without a full scan. A manual refresh requests a new scan even if another is in progress. The refresh tooltip shows the last update time. Failed or delayed updates surface a warning with the last snapshot time and a retry action.
+The panel listens for workspace, agent, and local journal changes. Unchanged graph updates preserve the mounted cards and keyboard focus; tool and token changes in topology update the detail header without rebuilding the conversation. While visible, it checks focus and missed updates every 1.5 seconds and reconciles the graph after 15 seconds without a full scan. A manual refresh requests a new scan even if another is in progress. The refresh tooltip shows the last update time. Failed or delayed updates surface a warning with the last snapshot time and a retry action.
 
 Each host agent scan prioritizes the current workspace and covers up to 48 workspaces. Verified local chat tabs are reconciled separately. An open tab with no known turn is idle, not a completed task. Regular history includes up to 40 conversations, at most five per workspace. The local journal can supply up to 40 additional parent conversations with subagents. Removed workspaces appear only in history when their project can still be identified. The plugin never recreates them on disk.
 

@@ -24,7 +24,8 @@ export function renderGraphView(
   onToggle: (group: string, open: boolean, parent: string, selected: boolean) => void,
   explicitWorkspace: boolean,
   openStates: ReadonlySet<TopologyNode['state']>,
-  toggleState: (status: TopologyNode['state'], key: string) => void
+  toggleState: (status: TopologyNode['state'], key: string) => void,
+  latestActivity: (id: string) => number | null
 ): { view: HTMLElement; disconnect: () => void } {
   const view = el('div', 'graph-view')
   // Automatic workspace focus is not a request to select all of its agents.
@@ -57,7 +58,10 @@ export function renderGraphView(
     const descendants = graph.childrenById.get(node.id) ?? []
     const count = descendants.length
     const status = nodeStatus(node)
-    const relative = (at: number) => node.updatedAt ? formatRelativeTime(node.updatedAt, at) : ''
+    const relative = (at: number) => {
+      const updated = latestActivity(node.id)
+      return updated ? formatRelativeTime(updated, at) : ''
+    }
     const parent = node.parentId ? graph.nodeById.get(node.parentId) : null
     const branch = node.branch === parent?.branch ? null : node.branch
     const tooltip = (at: number) => [node.roleLabel, node.title, status, relative(at), node.subtitle, branch,

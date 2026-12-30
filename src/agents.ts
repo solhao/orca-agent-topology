@@ -121,7 +121,10 @@ export class AgentDirectory {
     }
     this.observations.set(paneKey, { ...event, stateStartedAt })
     if (!this.firstSeen.has(id)) this.firstSeen.set(id, stateStartedAt)
-    if (!event.significant && previous && timestamp - previous.timestamp < 2500) return null
+    if (!event.significant && previous && timestamp - previous.timestamp < 2500 &&
+        previous.sessionId === sessionId && previous.terminalId === terminalId &&
+        previous.workspaceId === workspaceId && previous.agentTitle === event.agentTitle &&
+        previous.stateStartedAt === stateStartedAt) return null
     return event
   }
 

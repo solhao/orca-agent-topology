@@ -140,6 +140,7 @@ export function activateWithFocus(
   let timeline: TimelineEvent[] = []
   let persistTimer: ReturnType<typeof setTimeout> | null = null
   let pushTimer: ReturnType<typeof setTimeout> | null = null
+  let inventoryTimer: ReturnType<typeof setTimeout> | null = null
   let focusCheckTimer: ReturnType<typeof setTimeout> | null = null
   let snapshotInFlight: Promise<TopologySnapshot> | null = null
   let timelineDirty = false
@@ -151,6 +152,7 @@ export function activateWithFocus(
   let lastTabsSig = ''
   let latest: TopologySnapshot | null = null
   let lastScanAt = 0
+  let lastJournalRebuild = 0
 
   function nextTimestamp(): number {
     return Math.max(Date.now(), (latest?.generatedAt ?? 0) + 1)
@@ -275,9 +277,9 @@ export function activateWithFocus(
     }, 500)
   }
 
-  async function buildSnapshot(): Promise<TopologySnapshot> {
+  async function buildSnapshot(manual = false): Promise<TopologySnapshot> {
     if (snapshotInFlight) return snapshotInFlight
-    snapshotInFlight = collectSnapshot().finally(() => {
+    snapshotInFlight = collectSnapshot(manual).finally(() => {
       snapshotInFlight = null
       if (pushAfterScan) {
         pushAfterScan = false
@@ -287,7 +289,7 @@ export function activateWithFocus(
     return snapshotInFlight
   }
 
-  async function collectSnapshot(): Promise<TopologySnapshot> {
+  async function collectSnapshot(manual: boolean): Promise<TopologySnapshot> {
     await storageReady
     const startedAt = Date.now()
     const warnings: string[] = []
@@ -565,7 +567,11 @@ export function activateWithFocus(
     }
 
     try {
-      agents = await enrichExecution(agents, true)
+      // Status bursts do not invalidate every chat. The epoch/sequence
+      // indexes refresh changed sessions; manual and periodic reads bypass them.
+      const rebuild = manual || startedAt - lastJournalRebuild >= 15_000
+      agents = await enrichExecution(agents, rebuild)
+      if (rebuild) lastJournalRebuild = startedAt
     } catch {
       for (const agent of agents) {
         const previous = directory.get(agent.id)
@@ -647,7 +653,7 @@ export function activateWithFocus(
       // A manual request must sample after the click. Concurrent waiters
       // join a single trailing scan, even if the preceding one failed.
       if (snapshotInFlight) await snapshotInFlight.catch(() => {})
-      return buildSnapshot()
+      return buildSnapshot(true)
     }),
     orca.panels.handle('topology.sync', async ({ since }) => {
       if (!latest || Date.now() - lastScanAt >= 15_000) return buildSnapshot()
@@ -682,8 +688,8 @@ export function activateWithFocus(
         timeline.push(event)
         if (timeline.length > MAX_TIMELINE_EVENTS) timeline.shift()
         schedulePersist()
+        schedulePush()
       }
-      schedulePush()
     })
   )
 
@@ -717,21 +723,26 @@ export function activateWithFocus(
       }, 350)
     }),
     watchLocalFocus(() => {
-      if (disposed || focusCheckTimer) return
-      focusCheckTimer = setTimeout(() => {
+      if (disposed || (!latest && !snapshotInFlight)) return
+      // Prioritize the active split. Enumerating every background tab is
+      // unnecessary on each editor selection or cursor write.
+      if (!focusCheckTimer) focusCheckTimer = setTimeout(() => {
         focusCheckTimer = null
-        // Background tabs can move or close without changing the active tab.
-        if (latest) void readChats().then(({ tabs, homes }) => {
-          if (JSON.stringify([tabs, [...homes]]) !== lastTabsSig) schedulePush()
-        }).catch(() => {})
         void checkFocus().catch(error => orca.log(`focus update failed: ${errorCodeOf(error)}`))
       }, 50)
+      if (!inventoryTimer) inventoryTimer = setTimeout(() => {
+        inventoryTimer = null
+        void readChats().then(({ tabs, homes }) => {
+          if (!disposed && JSON.stringify([tabs, [...homes]]) !== lastTabsSig) schedulePush()
+        }).catch(() => {})
+      }, 300)
     })
   )
 
   activeCleanup = async () => {
     disposed = true
     if (journalTimer) clearTimeout(journalTimer)
+    if (inventoryTimer) clearTimeout(inventoryTimer)
     if (pushTimer) {
       clearTimeout(pushTimer)
       pushTimer = null

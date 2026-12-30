@@ -204,9 +204,9 @@ function readActiveTab(db: DatabaseSync): LocalFocusInfo | null {
   const activeGroupId = parseJson<string>(groupIdRow?.payload)
 
   const groupsRow = partStmt.get(JSON.stringify(['tabGroups', worktreeId]))
-  const groups = parseJson<Array<{ id?: string; activeTabId?: string | null }>>(groupsRow?.payload) ?? []
-  const activeGroup =
-    (activeGroupId ? groups.find((group) => group.id === activeGroupId) : undefined) ?? groups[0]
+  const groups = parseJson<Array<{ id?: string; worktreeId?: string; activeTabId?: string | null }>>(groupsRow?.payload) ?? []
+  const activeGroup = activeGroupId ? groups.find(group => group.id === activeGroupId)
+    : groups.length === 1 ? groups[0] : undefined
   let activeTabId = typeof activeGroup?.activeTabId === 'string' ? activeGroup.activeTabId : null
 
   if (!activeTabId) {
@@ -221,12 +221,33 @@ function readActiveTab(db: DatabaseSync): LocalFocusInfo | null {
         Array<{
           id?: string
           entityId?: string
+          groupId?: string
+          worktreeId?: string
+          executionHostId?: string
           contentType?: string
           label?: string | null
           customLabel?: string | null
         }>
       >(tabsRow?.payload) ?? []
-    const tab = tabs.find((item) => item.id === activeTabId)
+    let tab = tabs.find(item => item.id === activeTabId)
+    // An editor or browser can take keyboard focus without replacing the
+    // conversation displayed in another split. Only that split's front tab
+    // counts; background tabs, recent activity and titles are not evidence.
+    if (tab?.contentType === 'editor' || tab?.contentType === 'browser') {
+      const visible = groups.flatMap(group => {
+        if (!group.id || group === activeGroup || !group.activeTabId ||
+            (group.worktreeId && group.worktreeId !== worktreeId)) return []
+        return tabs.filter(t => t.id === group.activeTabId && t.contentType === 'agent-session' &&
+          (!t.groupId || t.groupId === group.id) && (!t.worktreeId || t.worktreeId === worktreeId))
+      })
+      const only = visible.length === 1 ? visible[0] : undefined
+      if (only?.id) {
+        tab = only
+        activeTabId = only.id
+      }
+    }
+    if ((tab?.executionHostId && tab.executionHostId !== 'local') ||
+        (tab?.worktreeId && tab.worktreeId !== worktreeId)) return null
     tabLabel = (tab?.customLabel ?? tab?.label ?? null) || null
 
     if (tab?.contentType === 'agent-session' || activeTabId.startsWith('structured-agent-session-')) {
