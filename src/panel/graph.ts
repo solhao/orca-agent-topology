@@ -1,7 +1,9 @@
 import {
   formatClockTime,
   formatDuration,
-  timelineGroups,
+  childSections,
+  childKeys,
+  nodeIcon,
   collectLineageIds,
   computeEdgePath,
   formatRelativeTime,
@@ -20,8 +22,8 @@ export function renderGraphView(
   selectedId: string | null,
   now: number,
   onSelect: (id: string) => void,
-  expanded: Set<string>,
-  onToggle: (group: string, open: boolean, parent: string, selected: boolean) => void,
+  expanded: ReadonlySet<string>,
+  onToggle: (group: string, open: boolean, parent: string, selected: boolean, reset?: string[]) => void,
   explicitWorkspace: boolean,
   openStates: ReadonlySet<TopologyNode['state']>,
   toggleState: (status: TopologyNode['state'], key: string) => void,
@@ -33,22 +35,40 @@ export function renderGraphView(
     graph.nodeById.get(selectedId)?.project?.threadGroup === true)
   const lineage = collectLineageIds(graph, selectedId, !workspaceFallback)
   const nodes = new Map<string, HTMLButtonElement>()
-  const branches: { fromId: string; toId: string; kind: 'child'; isHistory: boolean }[] = []
+  const ports = new Set<string>()
+  const links: { fromId: string; toId: string; kind: 'child'; active: boolean }[] = []
+  const selectedChild = graph.nodeById.get(selectedId ?? '')?.child
+  let expandedCount = 0
   const headings = el('div', 'graph-headings')
-  const hasChildren = graph.columns[3].length > 0
-  view.classList.toggle('with-children', hasChildren && !graph.execution)
   view.classList.toggle('execution-view', !!graph.execution)
-  const kinds = ['project', 'workspace', 'agent', 'network'] as const
+  const kinds = ['project', 'workspace', 'agent'] as const
   const hasHomes = graph.columns[0].some(n => n.project?.threadGroup)
   const labels = [hasHomes ? '分组' : '项目', '工作区', 'agent', 'subagent']
 
   if (!graph.execution) graph.columns.forEach((column, i) => {
-    if (i === 3 && !hasChildren) return
+    if (i === 3) return
     const count = column.length
     const heading = el('div', 'graph-heading')
     heading.append(icon(kinds[i]!), el('span', undefined, labels[i]), el('span', 'count', String(count)))
     headings.append(heading)
   })
+
+  // In the narrow layout these replace (rather than duplicate) the hidden
+  // project/workspace cards. Use the same node identity for navigation.
+  function contextRow(project: TopologyNode, workspace?: TopologyNode): HTMLElement {
+    const row = el('div', 'scope-trail')
+    for (const node of [project, workspace]) {
+      if (!node) continue
+      if (row.childElementCount) row.append(icon('next'))
+      const key = 'scope:' + JSON.stringify([workspace?.id, node.id])
+      const part = button(key, 'scope-label', node.title, () => onSelect(node.id))
+      part.dataset.nodeId = node.id
+      part.setAttribute('aria-pressed', String(node.id === selectedId))
+      part.append(icon(node.kind === 'workspace' ? 'workspace' : 'project'), el('span', undefined, node.title))
+      row.append(part)
+    }
+    return row
+  }
 
   const hasFocusedSession = graph.columns[2].some(a => a.isFocusedSession)
 
@@ -69,7 +89,7 @@ export function renderGraphView(
       node.sharedRepoCount > 1 ? `${node.sharedRepoCount} 个并行工作区` : null].filter(Boolean).join(' · ')
     const btn = button(node.id, 'topo-node', '', () => onSelect(node.id))
     bindTime(btn, now, tooltip, 'title')
-    nodes.set(node.id, btn)
+    if (!node.child) nodes.set(node.id, btn)
     btn.dataset.nodeId = node.id
     btn.dataset.kind = node.kind
     btn.classList.toggle('lineage', lineage.has(node.id))
@@ -96,7 +116,7 @@ export function renderGraphView(
       // On a single branch the child already names the same status.
       title.prepend(icon(node.state))
     } else if (summary ? urgent : !grouped || node.state === 'attention' || status !== stateLabel(node.state)) {
-      row.append(icon(status === '失败' ? 'attention' : node.state), el('span', 'state-text', status))
+      row.append(icon(nodeIcon(node)), el('span', 'state-text', status))
     }
     if (node.child) {
       const child = node.child
@@ -124,7 +144,7 @@ export function renderGraphView(
       const model = node.modelLabel ?? node.engineLabel
       if (model && node.title !== model && node.title !== model + ' Chat') meta = model
     }
-    if (node.kind === 'agent' && count) {
+    if (graph.execution && node.kind === 'agent' && count) {
       const children = node.agent?.subagents ?? []
       const running = children.filter(c => c.state === 'working').length
       meta = [running ? running + '/' + count + ' 运行中' : count + ' subagent', meta].filter(Boolean).join(' · ')
@@ -168,35 +188,71 @@ export function renderGraphView(
 
   function renderBranch(agent: TopologyNode): HTMLElement {
     const branch = el('div', 'agent-branch')
-    branch.append(renderNode(agent))
+    const anchor = graph.execution ? branch : el('div', 'agent-anchor')
+    if (!graph.execution) branch.append(anchor)
+    anchor.append(renderNode(agent))
     const children = graph.childrenById.get(agent.id)
     if (!children?.length) return branch
-    const rail = el('div', 'child-rail')
-    rail.setAttribute('aria-label', 'subagent 时间线')
-    rail.classList.toggle('linked', lineage.has(agent.id))
-    for (const group of timelineGroups(children)) {
-      if (!group.live) {
-        const key = 'fold:' + group.nodes[0]!.id
-        const selected = group.nodes.some(node => node.id === selectedId)
-        const open = expanded.has(key) || selected
-        const errors = group.nodes.filter(node => node.child!.state === 'failed').length
-        const other = group.nodes.filter(node => node.child!.state === 'stopped' || node.child!.state === 'unverifiable').length
-        const fold = button(key, 'child-fold', open ? '收起已结束的 subagent' : '展开已结束的 subagent',
-          () => onToggle(key, !open, agent.id, selected))
-        fold.setAttribute('aria-expanded', String(open))
-        fold.append(icon(open ? 'down' : 'next'), el('span', undefined, '已结束 · ' + group.nodes.length))
-        if (errors) fold.append(el('span', 'child-error', errors + ' 失败'))
-        if (other) fold.append(el('span', 'child-error', other + ' 停止或未知'))
-        nodes.set(key, fold)
-        branches.push({ fromId: agent.id, toId: key, kind: 'child', isHistory: true })
-        rail.append(fold)
-        if (!open) continue
-      }
-      for (const node of group.nodes) {
-        branches.push({ fromId: agent.id, toId: node.id, kind: 'child', isHistory: !group.live })
-        rail.append(renderNode(node))
-      }
+    const { active, ended, other } = childSections(children)
+    const { branch: key, ended: endedKey, other: otherKey } = childKeys(agent.agent!)
+    const selected = (list: TopologyNode[]) => list.some(node => node.id === selectedId)
+
+    if (!graph.execution) {
+      const hasSelection = selected(children)
+      const open = expanded.has(key) || hasSelection
+      const label = (open ? '收起' : '展开') + '子任务 · ' + children.length +
+        (active.length ? '，活跃 ' + active.length : '')
+      const toggle = button(key, 'branch-toggle', label,
+        () => onToggle(key, !open, agent.id, hasSelection, [endedKey, otherKey]))
+      toggle.setAttribute('aria-label', agent.title + '，' + label)
+      toggle.setAttribute('aria-expanded', String(open))
+      toggle.classList.toggle('has-active', active.length > 0)
+      toggle.append(el('span', 'count', String(children.length)), icon('next'))
+      branch.classList.add('has-children')
+      anchor.append(toggle)
+      if (!open) return branch
+      branch.classList.add('expanded-right')
+      expandedCount += children.length
+      nodes.set(key, toggle)
+      ports.add(key)
     }
+
+    const rail = el('div', 'child-rail')
+    rail.setAttribute('role', 'group')
+    rail.setAttribute('aria-label', agent.title + ' 的子任务')
+    rail.classList.toggle('linked', lineage.has(agent.id))
+    // A right branch starts at the disclosure, not at the parent card.
+    function appendItem(btn: HTMLButtonElement, onPath: boolean): void {
+      rail.append(btn)
+      if (graph.execution) return
+      const toId = btn.dataset.key!
+      nodes.set(toId, btn)
+      links.push({
+        fromId: key, toId, kind: 'child',
+        active: lineage.has(agent.id) && (!selectedChild || onPath)
+      })
+    }
+
+    for (const node of active) appendItem(renderNode(node), node.id === selectedId)
+
+    function appendFold(key: string, label: string, list: TopologyNode[]): void {
+      if (!list.length) return
+      const hasSelection = selected(list)
+      const open = expanded.has(key) || hasSelection
+      const errors = list.filter(node => node.child?.state === 'failed').length
+      const fold = button(key, 'child-fold', (open ? '收起' : '展开') + label + '的子任务',
+        () => onToggle(key, !open, agent.id, hasSelection))
+      fold.setAttribute('aria-expanded', String(open))
+      fold.append(icon(open ? 'down' : 'next'), el('span', undefined, label + ' · ' + list.length))
+      if (errors) fold.append(el('span', 'child-error', errors + ' 失败'))
+      appendItem(fold, hasSelection)
+      if (open) for (const node of list) appendItem(renderNode(node), node.id === selectedId)
+    }
+
+    appendFold(endedKey, '已结束', ended)
+    const idle = other.some(node => node.child?.state === 'idle')
+    const unknown = other.some(node => node.child?.state === 'unverifiable')
+    appendFold(otherKey, idle && unknown ? '空闲及未确认' : idle ? '空闲' : '未确认', other)
     branch.append(rail)
     return branch
   }
@@ -252,11 +308,13 @@ export function renderGraphView(
     const children = graph.childrenById.get(project.id) ?? []
     if (project.project?.threadGroup) {
       const direct = el('div', 'agent-group direct-chats')
+      if (expanded.size || selectedChild) direct.append(contextRow(project))
       for (const agent of children) direct.append(renderBranch(agent))
       if (children.length) workspaces.append(direct)
     } else for (const workspace of children) {
       const row = el('div', 'workspace-lane')
       const agents = el('div', 'agent-group')
+      if (expanded.size || selectedChild) agents.append(contextRow(project, workspace))
       for (const agent of graph.childrenById.get(workspace.id) ?? []) {
         agents.append(renderBranch(agent))
       }
@@ -265,6 +323,14 @@ export function renderGraphView(
     }
     if (workspaces.childElementCount) lane.append(workspaces)
     canvas.append(lane)
+  }
+  if (expandedCount) {
+    view.classList.add('branched')
+    const heading = el('div', 'graph-heading sub-head')
+    heading.append(icon('network'), el('span', undefined, '子任务'), el('span', 'count', String(expandedCount)))
+    headings.append(heading)
+  } else {
+    view.classList.toggle('can-expand', graph.columns[3].length > 0)
   }
   scroll.append(canvas)
   view.append(headings, scroll)
@@ -286,12 +352,15 @@ export function renderGraphView(
   }
   svg.append(defs)
   const activePaths = svgEl('g')
-  const paths = [...graph.edges, ...branches].map(edge => {
-    const active = lineage.has(edge.fromId) && lineage.has(edge.toId)
-    const path = svgEl('path', 'topo-edge')
+  const paths = [...graph.edges, ...links].map(edge => {
+    const child = edge.kind === 'child'
+    const active = child ? edge.active : lineage.has(edge.fromId) && lineage.has(edge.toId)
+    const path = svgEl('path', child ? 'child-link' : 'topo-edge')
     path.classList.toggle('active', active)
-    path.classList.toggle('history', edge.isHistory)
-    path.setAttribute('marker-end', active ? 'url(#arrow-active)' : 'url(#arrow-default)')
+    if (!child) {
+      path.classList.toggle('history', edge.isHistory)
+      path.setAttribute('marker-end', active ? 'url(#arrow-active)' : 'url(#arrow-default)')
+    }
     const layer = active ? activePaths : svg
     layer.append(path)
     return { edge, path }
@@ -302,7 +371,7 @@ export function renderGraphView(
   // leaf geometry until the next layout change, even for a large fan-out.
   const boxes = new Map<string, RectBox>()
   const sticky = new Map([...nodes].filter(([id]) =>
-    id === selectedId || graph.childrenById.has(id) || (graph.nodeById.get(id)?.layer ?? 3) < 2))
+    ports.has(id) || id === selectedId || graph.childrenById.has(id) || (graph.nodeById.get(id)?.layer ?? 3) < 2))
   let frame = 0
   let lastWidth = 0
   let lastHeight = 0
@@ -310,7 +379,7 @@ export function renderGraphView(
   function redraw(layoutChanged: boolean): void {
     frame = 0
     const viewport = scroll.getBoundingClientRect()
-    const selected = selectedId && nodes.get(selectedId)
+    const selected = selectedId ? nodes.get(selectedId) : undefined
     // Resizing can move a previously visible branch by hundreds of pixels.
     // Do not jump back to it if the user had intentionally scrolled away.
     if (selected && selectedVisible && (viewport.width !== lastWidth || viewport.height !== lastHeight)) {
@@ -324,7 +393,7 @@ export function renderGraphView(
     const targets = layoutChanged || !boxes.size ? nodes : sticky
     targets.forEach((btn, id) => {
       const rect = btn.getBoundingClientRect()
-      if (id === selectedId) selectedVisible = rect.bottom > viewport.top && rect.top < viewport.bottom
+      if (id === selectedId) selectedVisible = rect.width > 0 && rect.bottom > viewport.top && rect.top < viewport.bottom
       const y = rect.top - base.top
       if (!layoutChanged && boxes.get(id)?.y === y) return
       boxes.set(id, { x: rect.left - base.left, y, w: rect.width, h: rect.height })
@@ -336,8 +405,8 @@ export function renderGraphView(
       const from = boxes.get(edge.fromId)!
       const to = boxes.get(edge.toId)!
       const stacked = (edge.kind === 'project-workspace' || edge.kind === 'project-agent') && to.x < from.x + from.w
-      // In stacked mode CSS draws a vertical time rail below the agent.
-      const d = edge.kind === 'child' && to.x < from.x + from.w ? '' : computeEdgePath(from, to, stacked)
+      // Zero-width endpoints are the ancestors replaced by breadcrumbs.
+      const d = from.w && to.w ? computeEdgePath(from, to, stacked, edge.kind !== 'child') : ''
       if (d !== path.getAttribute('d')) path.setAttribute('d', d)
     }
   }

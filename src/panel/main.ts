@@ -1,6 +1,8 @@
 import {
   breadcrumbPath,
   nodeStatus,
+  nodeIcon,
+  childKeys,
   distinctTask,
   summarizeChildren,
   buildTopologyGraph,
@@ -230,10 +232,17 @@ function activeKey(): string | undefined {
   return document.activeElement instanceof HTMLElement ? document.activeElement.dataset.key : undefined
 }
 
+function visibleControl(key: string): HTMLElement | undefined {
+  const escaped = CSS.escape(key)
+  const target = rootEl.querySelector<HTMLElement>(`[data-key="${escaped}"]`)
+  if (target?.offsetWidth) return target
+  // Narrow branched graphs expose the same ancestors as breadcrumb buttons.
+  return rootEl.querySelector<HTMLElement>(`.scope-label[data-node-id="${escaped}"]`) ?? undefined
+}
+
 function restoreFocus(key?: string): void {
   if (!key) return
-  const target = rootEl.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`)
-  target?.focus({ preventScroll: true })
+  visibleControl(key)?.focus({ preventScroll: true })
 }
 
 function renderDetailOnly(): void {
@@ -529,7 +538,7 @@ function renderDetailHeader(graph: TopologyGraph, selected: TopologyNode, now: n
   const badge = el('span', `state-badge ${selected.state}`)
   const status = nodeStatus(selected)
   badge.classList.toggle('failed', status === '失败')
-  badge.append(icon(status === '失败' ? 'attention' : selected.state), el('span', undefined, status))
+  badge.append(icon(nodeIcon(selected)), el('span', undefined, status))
   titleRow.append(badge)
   header.append(titleRow)
 
@@ -622,7 +631,7 @@ function renderDetailHeader(graph: TopologyGraph, selected: TopologyNode, now: n
     const stats = summarizeChildren(children)
     const line = el('div', 'run-summary')
     line.append(el('strong', undefined, children.length + ' subagent'))
-    for (const [key, label] of [['working', '运行中'], ['waiting', '待处理'], ['ended', '已结束'], ['unknown', '未知']] as const) {
+    for (const [key, label] of [['working', '运行中'], ['waiting', '待处理'], ['ended', '已结束'], ['idle', '空闲'], ['unknown', '未确认']] as const) {
       if (stats[key]) line.append(el('span', key, label + ' ' + stats[key]))
     }
     if (stats.failed) {
@@ -786,6 +795,35 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
   return pane
 }
 
+// A disclosure near the bottom of the viewport must reveal more than
+// its chevron. Keep the trigger in view even for very large histories.
+function revealDisclosure(key: string, open: boolean): void {
+  const trigger = visibleControl(key)
+  const scroll = trigger?.closest('.topo-scroll')
+  if (!trigger || !scroll) return
+  const branch = trigger.closest('.agent-branch')
+  if (!open || !branch) {
+    trigger.scrollIntoView({ block: 'nearest' })
+    return
+  }
+  const outer = trigger.classList.contains('branch-toggle')
+  const start = outer ? branch : trigger
+  const trail = outer ? branch.previousElementSibling : null
+  const top = trail?.matches('.scope-trail') && trail.clientHeight
+    ? trail.getBoundingClientRect().top : start.getBoundingClientRect().top
+  const viewport = scroll.getBoundingClientRect()
+  const room = top - viewport.top - parseFloat(getComputedStyle(scroll).scrollPaddingTop)
+  const clipped = branch.getBoundingClientRect().bottom - viewport.bottom + 10
+  scroll.scrollTop += Math.min(room, Math.max(0, clipped))
+  if (outer && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    // Reveal from the port without transforming any of the SVG endpoints.
+    branch.querySelector('.child-rail')?.animate(
+      [{ clipPath: 'inset(0 100% 0 0)', opacity: 0 }, { clipPath: 'inset(0)', opacity: 1 }],
+      { duration: 165, easing: 'ease-out' }
+    )
+  }
+}
+
 function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
   const pane = el('section', 'topo-pane')
   pane.setAttribute('aria-label', state.execution ? '全局执行' : '项目与 agent 拓扑')
@@ -828,11 +866,13 @@ function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
     }
   } else {
     const { view, disconnect } = renderGraphView(graph, state.selectedId, now, id => selectNode(id, true),
-      state.expandedGroups, (key, open, parent, selected) => {
+      state.expandedGroups, (key, open, parent, selected, reset) => {
         if (open) state.expandedGroups.add(key)
         else state.expandedGroups.delete(key)
+        if (!open && reset) for (const nested of reset) state.expandedGroups.delete(nested)
         if (!open && selected) state.selectedId = parent
         render({ focusKey: key })
+        revealDisclosure(key, open)
       }, state.explicitWorkspace, state.openStates, (status, key) => {
         if (state.openStates.has(status)) state.openStates.delete(status)
         else state.openStates.add(status)
@@ -841,6 +881,16 @@ function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
       }, id => currentGraph?.nodeById.get(id)?.updatedAt ?? null)
     disconnectGraph = disconnect
     pane.append(view)
+    if (view.classList.contains('branched')) {
+      const close = button('collapse-branches', 'close-all', '收起全部子任务', () => {
+        const selected = graph.nodeById.get(state.selectedId ?? '')
+        if (selected?.child) state.selectedId = selected.parentId
+        state.expandedGroups.clear()
+        render({ reveal: true, focusKey: state.selectedId ?? 'topology' })
+      })
+      close.append(icon('back'), el('span', undefined, '收起分支'))
+      modes.append(close)
+    }
   }
   return pane
 }
@@ -914,7 +964,7 @@ function render({ reveal, focusKey = activeKey(), sync, follow }: RenderOptions 
   if (scroll) {
     scroll.scrollTop = topologyTop
     if (reveal || changed) {
-      const target = scroll.querySelector('.topo-node.selected') ??
+      const target = (state.selectedId && visibleControl(state.selectedId)) ||
         (state.execution && agent ? scroll.querySelector(`[data-key="execution:${agent.state}"]`) : null)
       target?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     }
@@ -993,6 +1043,16 @@ function applyIncomingSnapshot(snapshot: TopologySnapshot | Error): void {
     updateStableView(previous, snapshot)
     return
   }
+  // Keep expansion through filtering and refreshes, but never carry it
+  // over to a reused terminal, removed agent or a new journal epoch.
+  if (state.expandedGroups.size) {
+    const valid = new Set<string>()
+    for (const agent of snapshot.agents) {
+      if (!agent.subagents?.length) continue
+      for (const key of Object.values(childKeys(agent))) valid.add(key)
+    }
+    for (const key of state.expandedGroups) if (!valid.has(key)) state.expandedGroups.delete(key)
+  }
   state.error = null
   render({ follow, reveal: follow, sync: true })
 }
@@ -1025,7 +1085,12 @@ function setupKeyboardNavigation(): void {
         if (split.matches) restoreFocus('timeline')
       } else if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
         event.preventDefault()
-        const next = navigateGraphKey(currentGraph, state.selectedId, event.key, state.openStates)
+        const graph = currentGraph
+        // Keyboard traversal must follow the displayed order, never reveal
+        // a different agent's collapsed branch by selecting a hidden child.
+        const rendered = Array.from(rootEl.querySelectorAll<HTMLElement>('.child-rail [data-node-id]'),
+          element => graph.nodeById.get(element.dataset.nodeId!)!)
+        const next = navigateGraphKey(graph, state.selectedId, event.key, state.openStates, rendered)
         if (next) selectNode(next, false)
       }
     }

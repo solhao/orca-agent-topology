@@ -358,7 +358,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
     columns[node.layer].push(node)
     nodeById.set(node.id, node)
     if (node.parentId) {
-      // Child links use the time rail, not the project/workspace SVG layer.
+      // Only mounted children (or their fold) get edges in the panel.
       if (!node.child) edges.push({
         fromId: node.parentId,
         toId: node.id,
@@ -473,8 +473,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
       for (const parent of builtAgents) {
         descendants.push(parent)
         for (const child of parent.agent?.subagents ?? []) {
-          const state = child.state === 'working' ? 'working' :
-            child.state === 'completed' || child.state === 'idle' ? 'done' : 'attention'
+          const state = childVisualState[child.state]
           descendants.push({
             ...parent, kind: 'subagent', layer: 3, parentId: parent.id,
             id: 'child:' + JSON.stringify([parent.id, parent.agent!.orcaSessionId, child.epoch, child.id]),
@@ -531,9 +530,21 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
 
 const priorities = ['attention', 'working', 'done', 'idle', 'history'] as const
 
+// UI grouping does not change the outcome recorded by the journal.
+const childVisualState: Record<SubagentRecord['state'], VisualState> = {
+  working: 'working', waiting: 'attention', blocked: 'attention', failed: 'attention',
+  completed: 'done', stopped: 'done', idle: 'idle', unverifiable: 'idle'
+}
+
 export function childStateLabel(state: SubagentRecord['state']): string {
   return { working: '运行中', blocked: '需处理', waiting: '等待中', completed: '已完成',
     idle: '已空闲', failed: '失败', stopped: '已停止', unverifiable: '状态未知' }[state]
+}
+
+export function nodeIcon(node: TopologyNode) {
+  const child = node.child?.state
+  if (child === 'stopped' || child === 'unverifiable') return child
+  return nodeStatus(node) === '失败' ? 'attention' : node.state
 }
 
 export function distinctTask(agent: AgentRecord): string | null {
@@ -554,7 +565,7 @@ export function nodeStatus(node: TopologyNode): string {
 // Count open intervals, not CPU time. A finish and start at the same
 // millisecond do not overlap. With incomplete timestamps omit the peak.
 export function summarizeChildren(children: readonly SubagentRecord[]) {
-  let working = 0, waiting = 0, failed = 0, ended = 0, unknown = 0
+  let working = 0, waiting = 0, failed = 0, ended = 0, idle = 0, unknown = 0
   let complete = true
   const changes: [number, number][] = []
   for (const c of children) {
@@ -562,6 +573,7 @@ export function summarizeChildren(children: readonly SubagentRecord[]) {
     else if (childActive(c)) waiting++
     else if (c.state === 'failed') failed++
     else if (c.state === 'unverifiable') unknown++
+    else if (c.state === 'idle') idle++
     else ended++
     if (!c.startedAt || c.state === 'unverifiable' ||
         (!childActive(c) && (c.settledAt === null || c.settledAt < c.startedAt))) {
@@ -577,24 +589,33 @@ export function summarizeChildren(children: readonly SubagentRecord[]) {
     open += change
     peak = Math.max(peak, open)
   }
-  return { working, waiting, failed, ended, unknown, peak: complete ? peak : null }
+  return { working, waiting, failed, ended, idle, unknown, peak: complete ? peak : null }
 }
 
 export function childActive(child: SubagentRecord): boolean {
   return child.state === 'working' || child.state === 'blocked' || child.state === 'waiting'
 }
 
-// Only adjacent settled entries fold. A resumed task splits its old group.
-export function timelineGroups(children: TopologyNode[]): { live: boolean; nodes: TopologyNode[] }[] {
-  const groups: { live: boolean; nodes: TopologyNode[] }[] = []
+// A heading can survive status changes and reordering, but not a new session
+// in the same pane or a reset journal. Never key a fold on its first member.
+export function childKeys(agent: AgentRecord) {
+  const scope = JSON.stringify([agent.id, agent.orcaSessionId, agent.subagents?.[0]?.epoch])
+  return { branch: 'children:' + scope, ended: 'ended:' + scope, other: 'other:' + scope }
+}
+
+// Keep launch order within each section. Interleaved runs must not split
+// the finished group; lack of a verified outcome is not a completion.
+export function childSections(children: readonly TopologyNode[]) {
+  const active: TopologyNode[] = []
+  const ended: TopologyNode[] = []
+  const other: TopologyNode[] = []
   for (const node of children) {
     if (!node.child) continue
-    const live = childActive(node.child)
-    const prev = groups.at(-1)
-    if (!live && prev && !prev.live) prev.nodes.push(node)
-    else groups.push({ live, nodes: [node] })
+    if (childActive(node.child)) active.push(node)
+    else if (node.child.state === 'idle' || node.child.state === 'unverifiable') other.push(node)
+    else ended.push(node)
   }
-  return groups
+  return { active, ended, other }
 }
 
 export function resolveFocusSelection(
@@ -686,12 +707,12 @@ export function breadcrumbPath(graph: TopologyGraph, selectedId: string | null):
 
 // Siblings share a vertical trunk inside the gap, even across hundreds of rows.
 // In compact graphs the project sits above both columns and feeds a left-hand trunk.
-export function computeEdgePath(from: RectBox, to: RectBox, stacked = false): string {
+export function computeEdgePath(from: RectBox, to: RectBox, stacked = false, arrow = true): string {
   const x = stacked ? from.x + 10 : from.x + from.w
   const y = stacked ? from.y + from.h : from.y + from.h / 2
   const end = to.y + to.h / 2
   const mid = stacked ? x : (x + to.x) / 2
-  const r = Math.min(7, Math.abs(end - y) / 2, Math.max(0, to.x - mid - 6))
+  const r = Math.min(7, Math.abs(end - y) / 2, Math.max(0, to.x - mid - (arrow ? 6 : 1)))
   const dy = Math.sign(end - y) * r
   const start = `M ${x} ${y}`
   if (end === y) return `${start} H ${to.x}`
@@ -701,7 +722,8 @@ export function computeEdgePath(from: RectBox, to: RectBox, stacked = false): st
 }
 
 export function navigateGraphKey(
-  graph: TopologyGraph, currentId: string | null, key: string, openStates?: ReadonlySet<VisualState>
+  graph: TopologyGraph, currentId: string | null, key: string, openStates?: ReadonlySet<VisualState>,
+  renderedChildren: readonly TopologyNode[] = graph.columns[3]
 ): string | null {
   if (graph.nodes.length === 0) return null
   // A child belongs to its parent's status group, regardless of its own state.
@@ -714,7 +736,8 @@ export function navigateGraphKey(
     return (key === 'End' || key === 'ArrowUp' ? list.at(-1) : list[0])?.id ?? null
   }
 
-  const layerNodes = graph.execution ? graph.columns[current.layer].filter(visible) : graph.columns[current.layer]
+  const level = current.child ? renderedChildren : graph.columns[current.layer]
+  const layerNodes = graph.execution ? level.filter(visible) : level
   const indexInLayer = layerNodes.findIndex((node) => node.id === current.id)
 
   if (key === 'ArrowDown') {
@@ -733,8 +756,8 @@ export function navigateGraphKey(
     return graph.execution && current.kind === 'agent' ? null : current.parentId
   }
   if (key === 'ArrowRight') {
-    const children = graph.childrenById.get(current.id) ?? []
-    return children[0]?.id ?? null
+    if (current.kind === 'agent') return renderedChildren.find(child => child.parentId === current.id)?.id ?? null
+    return graph.childrenById.get(current.id)?.[0]?.id ?? null
   }
   if (key === 'Home') {
     return layerNodes[0]?.id ?? null

@@ -23,6 +23,8 @@ const paths = {
   attention: 'M12 3a9 9 0 1 1 0 18 9 9 0 1 1 0-18 M12 7.5V13 M12 16.5v.1',
   done: 'M12 3a9 9 0 1 1 0 18 9 9 0 1 1 0-18 M8 12l3 3 5-6',
   idle: 'M5 12h14',
+  stopped: 'M5 5h14v14H5Z',
+  unverifiable: 'M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0 M9 9a3 3 0 1 1 4 2.83Q12 12 12 14 M12 17v.1',
   history: 'M3 10a9 9 0 1 1 1 7 M3 5v5h5 M12 7v5l3 2',
   check: 'M5 12l4.5 4.5L19 7',
   close: 'M6 6l12 12M6 18 18 6',

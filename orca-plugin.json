@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "agent-topology",
   "name": "agent 实况",
-  "version": "0.5.4",
-  "description": "Inspect project and no-project chats in a live topology or global execution view, with independent subagent timelines and turn metrics.",
+  "version": "0.6.0",
+  "description": "Inspect project and no-project chats in a live topology or global execution view, with expandable subagent branches, work history and turn metrics.",
   "engines": {
     "orca": ">=1.4.300"
   },

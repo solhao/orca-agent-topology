@@ -32,17 +32,21 @@ Switching views keeps the selected conversation, status filter, history setting 
 - **Follow the active conversation.** Switching chats or workspaces moves the highlight. When you move to an editor or browser, the last chat explicitly focused in the same workspace stays highlighted if it is still visible in another split. Otherwise the panel follows a sole visible chat or falls back to the workspace. It never guesses from a title or recent activity. When a tab is still loading, only the workspace path is highlighted. Selecting the workspace yourself highlights all its agents. A green path shows your selection; the current-session marker identifies Orca's focus. Turn off focus following to keep inspecting another branch.
 - **Hide idle branches.** In topology, “仅看活跃” hides idle sessions and empty workspaces while retaining finished turns, focus, unread workspaces and active subagents. Unread status is workspace-wide. Turn it off for all open sessions. Global execution keeps its own collapsible groups.
 - **Filter by status.** Select a status to show matching agents and their ancestors. Select it again to clear the filter. With no status filter, enable history to see closed conversations and previously active workspaces.
-- **Inspect a subagent.** Active and waiting subagents appear individually in start-time order. Consecutive finished entries collapse into a group that flags failures. Expand a group and select a node to read its replies, tool names, outcomes, and durations. A resumed subagent reappears as a separate node.
+- **Inspect a subagent.** In topology, only agents with children have a count button on the right edge. Click it to open or close that branch without opening the conversation. You can open several branches independently. “收起分支” closes them all. Select a child to read its replies, tool names, outcomes and durations.
+- **Read an expanded branch.** Running, waiting and blocked children appear first in start-time order. Completed, stopped and failed runs share one collapsed “已结束” group. Only actual failures receive a failure count. Idle and unverifiable entries stay in a separate neutral group; an unknown outcome is not treated as a success. Global execution keeps its vertical child groups.
 - **Read without losing your place.** User messages appear on the right and replies on the left. Scroll up to pause automatic scrolling, or jump to the latest message to resume it. On narrow panels, go back to the graph to return to the same position.
 
-The graph uses a fourth column for subagents when there is room, or nests their timeline under the parent agent. Status counts refer to parent agents only. “已结束” means the execution ended, not that you marked the thread as done. The detail header shows current tool names or recorded turn durations when available. Expand “更多” to see available token counts, branch and path. The header stays compact across refreshes and resets when you switch nodes. Its subagent breakdown links to a failed child; the peak counts overlapping lifetimes (including waits), and is omitted for incomplete timing data. Failure text is retrieved only for the selected child, never added to graph snapshots.
+Topology reserves no child column until a branch opens. On wide panels the children appear to the right of their agent. On narrow panels the project and workspace become a clickable path above each group, keeping agents and children side by side. Closing the last branch restores the original columns.
+
+Status counts refer to parent agents only. “已结束” means the execution ended, not that you marked the thread as done. The detail header shows current tool names or recorded turn durations when available. Expand “更多” to see available token counts, branch and path. The header stays compact across refreshes and resets when you switch nodes. Its subagent breakdown links to a failed child; the peak counts overlapping lifetimes (including waits), and is omitted for incomplete timing data. Failure text is retrieved only for the selected child, never added to graph snapshots.
 
 ## Keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
 | Up / Down | Move within the current level |
-| Left / Right | Go to the parent / first child |
+| Left / Right | Go to the parent / first visible child |
+| Tab, then Enter or Space | Focus and toggle the branch count or a collapsed group |
 | Home / End | Go to the first / last node at this level |
 | Enter / Esc | Open details / return to the graph |
 | F | Find the current conversation, clearing the status filter if needed |
