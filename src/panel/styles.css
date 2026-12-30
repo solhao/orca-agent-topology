@@ -694,3 +694,9 @@ kbd {
   .child-rail::before, .child-rail > button::before, .child-rail > button:last-child::after { display: none; }
   .child-rail .topo-node[data-kind='subagent'] { padding: 8px 10px; }
 }
+
+/* Thread homes have no workspace card. Span its track instead of reserving an empty column. */
+.workspace-lanes > .agent-group.direct-chats { grid-column: 1 / -1; }
+@container graph (min-width: 660px) {
+  .with-children .direct-chats .agent-branch > .topo-node { grid-column: 1 / 3; }
+}

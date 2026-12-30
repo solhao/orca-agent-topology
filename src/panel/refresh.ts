@@ -127,8 +127,9 @@ export function createDetailFeed(
     }
     const { id: agentId, sessionId, orcaSessionId } = agent
     const prev = current?.request
-    if (prev && prev.agentId === agentId && prev.sessionId === sessionId && prev.orcaSessionId === orcaSessionId &&
+    if (prev && prev.agentId === agentId && (orcaSessionId || prev.sessionId === sessionId) && prev.orcaSessionId === orcaSessionId &&
         prev.child?.id === child?.id && prev.child?.epoch === child?.epoch) {
+      prev.sessionId = sessionId
       return false
     }
     current = {

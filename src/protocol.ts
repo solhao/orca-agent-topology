@@ -21,6 +21,7 @@ export interface SubagentRecord extends SubagentRef {
 }
 
 export interface ProjectRecord {
+  threadGroup?: boolean
   id: string
   name: string
   kind: 'git' | 'folder'
@@ -30,6 +31,7 @@ export interface ProjectRecord {
 }
 
 export interface WorkspaceRecord {
+  threadHome?: boolean
   historyOnly?: boolean
   id: string
   projectId: string

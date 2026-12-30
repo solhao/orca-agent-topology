@@ -2,7 +2,9 @@
 
 A read-only sidebar for [Orca](https://www.onorca.dev). See which agents are working, which need your attention, and what each subagent did without switching between conversations.
 
-**Project → Workspace → agent → subagent**
+**Project → Workspace → agent → subagent** or **No project → agent → subagent**.
+
+Orca thread homes are grouped by host without displaying their internal UUID directories. Open local chat tabs are reconciled with verified session records, including background tabs that the host agent list omits. Moving a chat between workspaces keeps its selection and history when its Orca session identity is known. Unverified terminals remain workspace-scoped.
 
 ## Install
 

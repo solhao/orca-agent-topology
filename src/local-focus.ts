@@ -17,6 +17,11 @@ export interface LocalFocusInfo {
 }
 
 export interface SessionRecordMeta {
+  location: { executionHostId: string; workspaceId: string } | null
+  provider: string | null
+  name: string | null
+  createdAt: number | null
+  turn: { state: 'working' | 'done'; at: number; outcome: string | null } | null
   orcaSessionId: string
   nativeSessionId: string | null
   modelName: string | null
@@ -91,27 +96,59 @@ export function focusSignature(info: LocalFocusInfo | null): string {
 
 // Chat tabs are not terminals. Orca can report an open, settled chat's
 // workspace as inactive with zero terminals and no recent history entry.
-export function chatWorktrees(db: DatabaseSync): string[] {
-  const rows = db.prepare(`
-    SELECT part_key, payload FROM profile_state_document_parts
-    WHERE domain = 'workspaceSession' AND part_key LIKE '["unifiedTabs",%'
-  `).all()
-  const ids: string[] = []
-  for (const row of rows) {
-    const key = parseJson<unknown[]>(row.part_key)
-    const tabs = parseJson<{ contentType?: string }[]>(row.payload)
-    if (typeof key?.[1] === 'string' && Array.isArray(tabs) && tabs.some(tab => tab?.contentType === 'agent-session')) {
-      ids.push(key[1])
-    }
-  }
-  return ids
+export interface ChatTab {
+  worktreeId: string
+  session: string
+  title: string | null
 }
 
-export async function readLocalChatWorktrees(): Promise<string[]> {
+export interface ProfileChats {
+  tabs: ChatTab[]
+  homes: Set<string>
+}
+
+export function profileChats(db: DatabaseSync): ProfileChats {
+  const tabs: ChatTab[] = []
+  const homes = new Set<string>()
+  db.exec('BEGIN')
+  try {
+    const rows = db.prepare(`SELECT part_key, payload FROM profile_state_document_parts
+      WHERE domain = 'workspaceSession' AND part_key LIKE '["unifiedTabs",%'`).all()
+    for (const row of rows) {
+      const worktreeId = parseJson<unknown[]>(row.part_key)?.[1]
+      const items = parseJson<Array<{ contentType?: string; entityId?: string; id?: string;
+        worktreeId?: string; executionHostId?: string; customLabel?: string; label?: string }>>(row.payload)
+      if (typeof worktreeId !== 'string' || !Array.isArray(items)) continue
+      for (const tab of items) {
+        if (tab?.contentType !== 'agent-session' || (tab.executionHostId && tab.executionHostId !== 'local') ||
+          (tab.worktreeId && tab.worktreeId !== worktreeId)) continue
+        const session = tab.entityId || (typeof tab.id === 'string' && tab.id.startsWith('structured-agent-session-')
+          ? tab.id.slice('structured-agent-session-'.length) : null)
+        if (!session || typeof session !== 'string') continue
+        const title = [tab.customLabel, tab.label].find(t => typeof t === 'string' && t.trim())
+        tabs.push({ worktreeId, session, title: title ? prefix(title.trim(), 160) : null })
+      }
+    }
+    // Group origin is metadata, not a display name. Older profiles retained
+    // the thread-home- prefix even when they normalized the origin to manual.
+    try {
+      const doc = db.prepare('SELECT payload FROM profile_state_documents WHERE domain = ?')
+      const groups = parseJson<{ id: string; createdFrom?: string }[]>(doc.get('projectGroups')?.payload)
+      const folders = parseJson<{ id: string; projectGroupId: string; connectionId?: string }[]>(doc.get('folderWorkspaces')?.payload)
+      const ids = new Set(Array.isArray(groups) ? groups.filter(g => g?.createdFrom === 'thread-home').map(g => g.id) : [])
+      if (Array.isArray(folders)) for (const f of folders) {
+        if (f?.id && !f.connectionId && typeof f.projectGroupId === 'string' &&
+            (ids.has(f.projectGroupId) || f.projectGroupId.startsWith('thread-home-'))) homes.add('folder:' + f.id)
+      }
+    } catch { /* A profile without folder workspaces can still have chats. */ }
+    return { tabs, homes }
+  } finally { db.exec('ROLLBACK') }
+}
+
+export async function readLocalChats(): Promise<ProfileChats> {
   const dir = resolveOrcaDataDir()
-  if (!dir) return []
-  const path = join(resolveActiveProfileDir(dir), 'profile-state.db')
-  return await readDatabase(path, chatWorktrees).catch(() => null) ?? []
+  const path = dir && join(resolveActiveProfileDir(dir), 'profile-state.db')
+  return (path && await readDatabase(path, profileChats)) || { tabs: [], homes: new Set() }
 }
 
 export async function readLocalActiveFocus(): Promise<LocalFocusInfo | null> {
@@ -318,13 +355,31 @@ function parseSessionRecordMeta(
   nativeId: string | null,
   recordJson: string
 ): SessionRecordMeta {
+  let location: SessionRecordMeta['location'] = null
+  let turn: SessionRecordMeta['turn'] = null
+  let provider: string | null = null
+  let name: string | null = null
+  let createdAt: number | null = null
   let modelName: string | null = null
   let effort: string | null = null
   let lastPrompt: string | null = null
   try {
     const parsed = JSON.parse(recordJson) as {
       options?: { model?: unknown; effort?: unknown }
-      lastTurn?: { prompt?: unknown }
+      lastTurn?: { prompt?: unknown; at?: unknown; state?: unknown; outcome?: unknown }
+      provider?: unknown; createdAt?: unknown; conversationName?: unknown
+      location?: SessionRecordMeta['location']
+    }
+    if (typeof parsed.location?.executionHostId === 'string' && typeof parsed.location.workspaceId === 'string') {
+      location = parsed.location
+    }
+    if (typeof parsed.provider === 'string') provider = parsed.provider
+    if (typeof parsed.createdAt === 'number') createdAt = parsed.createdAt
+    if (typeof parsed.conversationName === 'string') name = truncateText(parsed.conversationName, 160) || null
+    const last = parsed.lastTurn
+    if (typeof last?.at === 'number' && (last.state === 'open' || last.state === 'settled')) {
+      turn = { state: last.state === 'open' ? 'working' : 'done', at: last.at,
+        outcome: typeof last.outcome === 'string' ? last.outcome : null }
     }
     if (typeof parsed.options?.model === 'string' && parsed.options.model.trim()) {
       modelName = parsed.options.model.trim()
@@ -339,7 +394,7 @@ function parseSessionRecordMeta(
   } catch {
     // Ignore malformed record.
   }
-  return { orcaSessionId: sessionId, nativeSessionId: nativeId, modelName, effort, lastPrompt }
+  return { orcaSessionId: sessionId, nativeSessionId: nativeId, modelName, effort, lastPrompt, location, provider, createdAt, name, turn }
 }
 
 // A host may expose a native id, while the journal uses Orca ids. Both

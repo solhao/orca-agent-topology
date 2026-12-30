@@ -56,7 +56,7 @@ export interface TopologyNode {
 export interface TopologyEdge {
   fromId: string
   toId: string
-  kind: 'project-workspace' | 'workspace-agent'
+  kind: 'project-workspace' | 'workspace-agent' | 'project-agent'
   isHistory: boolean
 }
 
@@ -335,10 +335,11 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
     if (!projectMap.has(ws.projectId)) {
       projectMap.set(ws.projectId, {
         id: ws.projectId,
+        threadGroup: ws.threadHome,
         name: ws.projectName || pathBasename(ws.path) || '未归属项目',
         kind: ws.kind === 'worktree' ? 'git' : 'folder',
         hostId: ws.hostId,
-        path: ws.path,
+        path: ws.threadHome ? '' : ws.path,
         hidden: false
       })
     }
@@ -370,7 +371,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
       if (!node.child) edges.push({
         fromId: node.parentId,
         toId: node.id,
-        kind: node.layer === 1 ? 'project-workspace' : 'workspace-agent',
+        kind: node.layer === 1 ? 'project-workspace' : nodeById.get(node.parentId)?.project ? 'project-agent' : 'workspace-agent',
         isHistory: node.isHistoryOnly
       })
       const siblings = childrenById.get(node.parentId)
@@ -420,7 +421,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
         builtAgents.push({
           id: `agent:${agent.id}`,
           kind: 'agent',
-          parentId: wsNodeId,
+          parentId: ws.threadHome ? projectNodeId : wsNodeId,
           layer: 2,
           title: agent.title,
           subtitle: agent.taskTitle ?? agent.latestSummary ?? (agent.isHistoryOnly ? '历史会话' : null),
@@ -434,7 +435,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
           engineLabel: formatAgentKind(agent.agentKind),
           modelLabel: shortModelName(agent.modelName),
           branch: agent.branch ?? ws.branch,
-          path: ws.path,
+          path: ws.threadHome ? null : ws.path,
           hostBadge: hostLabel(ws.hostId),
           sharedRepoCount: 0,
           counts: emptyCounts(),
@@ -454,7 +455,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
       const terminalText = ws.terminalCount > 0 ? `${ws.terminalCount} 终端` : null
       const wsSubtitle = wsSummary ?? terminalText ?? (ws.focused ? '当前焦点工作区' : null)
 
-      descendants.push({
+      if (!ws.threadHome) descendants.push({
         id: wsNodeId,
         kind: 'workspace',
         parentId: projectNodeId,
@@ -511,7 +512,7 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
       isFocusedSession: false,
       unread: projectUnread,
       isHistoryOnly: false,
-      roleLabel: project.kind === 'git' ? 'Git 项目' : '本地目录',
+      roleLabel: project.threadGroup ? '会话分组' : project.kind === 'git' ? 'Git 项目' : '本地目录',
       engineLabel: null,
       modelLabel: null,
       branch: null,
@@ -566,6 +567,8 @@ export function resolveFocusSelection(
     const wsNodeId = `workspace:${focusedWorkspaceId}`
     // Activity and ordering do not prove which tab is focused.
     if (graph.nodeById.has(wsNodeId)) return wsNodeId
+    const group = graph.columns[0].find(n => n.project?.threadGroup && n.focused)
+    if (group) return group.id
   }
   return null
 }

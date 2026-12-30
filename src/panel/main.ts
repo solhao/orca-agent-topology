@@ -241,7 +241,8 @@ function renderDetailOnly(): void {
 }
 
 function selectNode(id: string, inspect: boolean, explicit = true): void {
-  state.explicitWorkspace = explicit && currentGraph?.nodeById.get(id)?.kind === 'workspace'
+  const node = currentGraph?.nodeById.get(id)
+  state.explicitWorkspace = explicit && (node?.kind === 'workspace' || node?.project?.threadGroup === true)
   state.selectedId = id
   if (inspect && !split.matches) state.detailOpen = true
   render({ reveal: true, focusKey: state.detailOpen ? 'back' : id, sync: inspect })
@@ -591,7 +592,7 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
   } else if (selected.project) {
     const childWorkspaces = graph.childrenById.get(selected.id) ?? []
     if (childWorkspaces.length > 0) {
-      addChip('工作区', String(childWorkspaces.length), true)
+      addChip(selected.project.threadGroup ? '会话' : '工作区', String(childWorkspaces.length), true)
     }
     const liveTotal = selected.counts.working + selected.counts.attention + selected.counts.done
     if (liveTotal > 0) {
@@ -663,7 +664,7 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
     const children = graph.childrenById.get(selected.id) ?? []
     if (children.length > 0) {
       const sectionTitle =
-        selected.kind === 'project' ? `下属工作区（${children.length}）` : `下属 agent（${children.length}）`
+        selected.kind === 'project' && !selected.project?.threadGroup ? `下属工作区（${children.length}）` : `下属 agent（${children.length}）`
       timelineScroll.append(el('div', 'section-caption', sectionTitle))
       const list = el('div', 'child-list')
       for (const child of children) {
@@ -767,7 +768,7 @@ function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
         render({ reveal: true })
       }))
     } else {
-      pane.append(emptyState('暂无项目', '在 Orca 中打开项目或文件夹后，工作区与 agent 会自动出现在这里。'))
+      pane.append(emptyState('暂无会话', '在 Orca 中发起聊天或打开工作区后，agent 会自动出现在这里。'))
     }
   } else {
     if (graph.activeOnlyFallback) pane.append(el('div', 'notice', '暂无活跃工作区，已显示全部工作区'))

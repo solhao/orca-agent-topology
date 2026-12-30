@@ -24,7 +24,8 @@ export function renderGraphView(
 ): { view: HTMLElement; disconnect: () => void } {
   const view = el('div', 'graph-view')
   // Automatic workspace focus is not a request to select all of its agents.
-  const workspaceFallback = !explicitWorkspace && !!selectedId && graph.nodeById.get(selectedId)?.kind === 'workspace'
+  const workspaceFallback = !explicitWorkspace && !!selectedId && (graph.nodeById.get(selectedId)?.kind === 'workspace' ||
+    graph.nodeById.get(selectedId)?.project?.threadGroup === true)
   const lineage = collectLineageIds(graph, selectedId, !workspaceFallback)
   const nodes = new Map<string, HTMLButtonElement>()
   const branches: { fromId: string; toId: string; kind: 'child'; isHistory: boolean }[] = []
@@ -89,7 +90,7 @@ export function renderGraphView(
     }
 
     const count = graph.childrenById.get(node.id)?.length ?? 0
-    let meta = `${count} 工作区`
+    let meta = node.project?.threadGroup ? `${count} agent` : `${count} 工作区`
     if (node.agent) meta = node.modelLabel ?? node.engineLabel ?? ''
     if (node.kind === 'agent' && count) meta = [meta, count + ' subagent'].filter(Boolean).join(' · ')
     if (node.child) {
@@ -149,7 +150,12 @@ export function renderGraphView(
     const lane = el('div', 'project-lane')
     lane.append(renderNode(project))
     const workspaces = el('div', 'workspace-lanes')
-    for (const workspace of graph.childrenById.get(project.id) ?? []) {
+    const children = graph.childrenById.get(project.id) ?? []
+    if (project.project?.threadGroup) {
+      const direct = el('div', 'agent-group direct-chats')
+      for (const agent of children) direct.append(renderBranch(agent))
+      if (children.length) workspaces.append(direct)
+    } else for (const workspace of children) {
       const row = el('div', 'workspace-lane')
       const agents = el('div', 'agent-group')
       for (const agent of graph.childrenById.get(workspace.id) ?? []) {
@@ -230,7 +236,7 @@ export function renderGraphView(
       if (!changed.has(edge.fromId) && !changed.has(edge.toId)) continue
       const from = boxes.get(edge.fromId)!
       const to = boxes.get(edge.toId)!
-      const stacked = edge.kind === 'project-workspace' && to.x < from.x + from.w
+      const stacked = (edge.kind === 'project-workspace' || edge.kind === 'project-agent') && to.x < from.x + from.w
       // In stacked mode CSS draws a vertical time rail below the agent.
       const d = edge.kind === 'child' && to.x < from.x + from.w ? '' : computeEdgePath(from, to, stacked)
       if (d !== path.getAttribute('d')) path.setAttribute('d', d)

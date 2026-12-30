@@ -1,8 +1,9 @@
+import { bindChats, isThreadHome } from './chats.ts'
 import type { Disposable, HostCallError, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   focusSignature,
   readLocalActiveFocus,
-  readLocalChatWorktrees,
+  readLocalChats,
   readSessionDetail,
   readSessionMetaMap,
   watchLocalFocus,
@@ -104,7 +105,7 @@ export default function activate(orca: OrcaWorkerApi) {
 export function activateWithFocus(
   orca: OrcaWorkerApi,
   readFocus: typeof readLocalActiveFocus,
-  readChatWorktrees = readLocalChatWorktrees
+  readChats = readLocalChats
 ) {
   const disposables: Disposable[] = []
   const directory = new AgentDirectory()
@@ -122,6 +123,7 @@ export function activateWithFocus(
   let disposed = false
   let saving = Promise.resolve()
   let lastFocusSig = ''
+  let lastTabsSig = ''
   let latest: TopologySnapshot | null = null
   let lastScanAt = 0
 
@@ -246,7 +248,12 @@ export function activateWithFocus(
     const startedAt = Date.now()
     const warnings: string[] = []
     const initialFocus = await readFocus()
+    const { tabs, homes } = await readChats().catch(() => {
+      warnings.push('暂时无法读取聊天标签，仅显示宿主提供的会话')
+      return { tabs: [], homes: new Set<string>() }
+    })
 
+    const tabsSig = JSON.stringify([tabs, [...homes]])
     let focusedContext: {
       workspaceId?: string
       branch: string
@@ -306,13 +313,15 @@ export function activateWithFocus(
         if (listRes.truncated || listRes.statusTruncated) warnings.push('工作区或状态信息不完整')
         workspaceToProject.clear()
         for (const item of listRes.workspaces) {
-          const inferredProjectId =
+          const threadHome = isThreadHome(item, homes)
+          const inferredProjectId = threadHome ? 'threads:' + (item.hostId ?? 'local') :
             item.projectId ?? (item.project ? `name:${item.project}` : `orphan:${item.id}`)
           const linkedProject = projectById.get(inferredProjectId)
-          const projectName = linkedProject?.name || item.project || pathBasename(item.path) || item.name
+          const projectName = threadHome ? '无项目会话' : linkedProject?.name || item.project || pathBasename(item.path) || item.name
           const rawState: RawWorkspaceState = item.status?.state ?? 'inactive'
           const record: WorkspaceRecord = {
             id: item.id,
+            threadHome,
             projectId: inferredProjectId,
             projectName,
             kind: item.kind,
@@ -407,7 +416,7 @@ export function activateWithFocus(
       // Keep the existing priority and cap, then fill unused slots with
       // otherwise inactive workspaces that still contain structured chats.
       const included = new Set(targets)
-      for (const id of await readChatWorktrees()) {
+      for (const id of new Set(tabs.map(tab => tab.worktreeId))) {
         const ws = localWorkspaceFor(workspaces, id)
         if (ws && !included.has(ws)) {
           targets.push(ws)
@@ -492,22 +501,15 @@ export function activateWithFocus(
     }
     const ids = agents.map(agent => agent.orcaSessionId ?? agent.sessionId).filter((id): id is string => !!id)
     try {
-      const metadata = await readSessionMetaMap(ids)
-      for (const agent of agents) {
-        const key = agent.orcaSessionId ?? agent.sessionId
-        const meta = key ? metadata.get(key) : null
-        if (!meta || (agent.orcaSessionId && agent.orcaSessionId !== meta.orcaSessionId)) continue
-        agent.orcaSessionId = meta.orcaSessionId
-        agent.modelName = meta.modelName
-        agent.effort = meta.effort
-        if (meta.lastPrompt !== agent.title) agent.latestSummary = meta.lastPrompt
-      }
+      const metadata = await readSessionMetaMap([...ids, ...tabs.map(tab => tab.session)])
+      agents = bindChats(agents, [...workspaces, ...archived], tabs, metadata, startedAt)
     } catch {
       // A temporary metadata failure must not change the selected journal
       // identity and cause the panel to discard its cached messages.
       for (const agent of agents) {
-        const previous = directory.get(agent.id)
+        const previous = latest?.agents.find(a => a.sessionId === agent.sessionId && a.workspaceId === agent.workspaceId)
         if (!agent.sessionId || previous?.sessionId !== agent.sessionId || agent.orcaSessionId) continue
+        agent.id = previous.id
         agent.orcaSessionId = previous.orcaSessionId
         agent.modelName = previous.modelName
         agent.effort = previous.effort
@@ -564,6 +566,7 @@ export function activateWithFocus(
       }
     }
 
+    lastTabsSig = tabsSig
     lastFocusSig = focusSignature(finalFocus)
     lastScanAt = Date.now()
     latest = {
@@ -688,6 +691,10 @@ export function activateWithFocus(
       if (disposed || focusCheckTimer) return
       focusCheckTimer = setTimeout(() => {
         focusCheckTimer = null
+        // Background tabs can move or close without changing the active tab.
+        if (latest) void readChats().then(({ tabs, homes }) => {
+          if (JSON.stringify([tabs, [...homes]]) !== lastTabsSig) schedulePush()
+        }).catch(() => {})
         void checkFocus().catch(error => orca.log(`focus update failed: ${errorCodeOf(error)}`))
       }, 50)
     })
