@@ -47,6 +47,7 @@ const state = {
   selectedId: null as string | null,
   autoScrollPinned: true,
   expandedTitle: false,
+  openStates: new Set<TopologyNode['state']>(['working']),
   expandedGroups: new Set<string>(),
   expandedMessages: new Set<string>()
 }
@@ -245,6 +246,7 @@ function renderDetailOnly(): void {
 function selectNode(id: string, inspect: boolean, explicit = true): void {
   const node = currentGraph?.nodeById.get(id)
   if (node && !node.agent) state.execution = false
+  if (state.execution && node?.agent) state.openStates.add(node.agent.state)
   state.explicitWorkspace = explicit && (node?.kind === 'workspace' || node?.project?.threadGroup === true)
   state.selectedId = id
   if (inspect && !split.matches) state.detailOpen = true
@@ -268,6 +270,8 @@ function jumpToFocusedSession(): void {
   const snapshot = state.snapshot
   if (!snapshot || !currentGraph) return
   if (filteredFocus(snapshot, currentGraph)) {
+    const target = snapshot.agents.find(a => a.id === snapshot.focusedAgentId)
+    if (state.execution && target) state.openStates.add(target.state)
     state.filter = 'all'
     render({ follow: true, reveal: true })
     return
@@ -290,6 +294,7 @@ function renderTopBar(snapshot: TopologySnapshot | null, graph: TopologyGraph | 
     const label = labels[kind]
     const btn = button(kind, 'filter', active ? '取消筛选，显示全部状态' : `仅显示${label} agent`, () => {
       state.filter = active ? 'all' : kind
+      if (state.execution && !active) state.openStates.add(kind)
       render({ reveal: true, follow: active && state.followFocus })
     })
     btn.setAttribute('aria-pressed', String(active))
@@ -848,7 +853,12 @@ function renderTopology(graph: TopologyGraph | null, now: number): HTMLElement {
         else state.expandedGroups.delete(key)
         if (!open && selected) state.selectedId = parent
         render({ focusKey: key })
-      }, state.explicitWorkspace)
+      }, state.explicitWorkspace, state.openStates, (status, key) => {
+        if (state.openStates.has(status)) state.openStates.delete(status)
+        else state.openStates.add(status)
+        render({ focusKey: key })
+        rootEl.querySelector(`[data-key="${key}"]`)?.scrollIntoView({ block: 'nearest' })
+      })
     disconnectGraph = disconnect
     pane.append(view)
   }
@@ -919,7 +929,9 @@ function render({ reveal, focusKey = activeKey(), sync, follow }: RenderOptions 
   if (scroll) {
     scroll.scrollTop = topologyTop
     if (reveal || changed) {
-      scroll.querySelector('.topo-node.selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      const target = scroll.querySelector('.topo-node.selected') ??
+        (state.execution && agent ? scroll.querySelector(`[data-key="execution:${agent.state}"]`) : null)
+      target?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     }
   }
   restoreDetailScroll()
@@ -974,7 +986,7 @@ function setupKeyboardNavigation(): void {
         if (split.matches) restoreFocus('timeline')
       } else if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
         event.preventDefault()
-        const next = navigateGraphKey(currentGraph, state.selectedId, event.key)
+        const next = navigateGraphKey(currentGraph, state.selectedId, event.key, state.openStates)
         if (next) selectNode(next, false)
       }
     }

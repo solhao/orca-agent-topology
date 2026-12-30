@@ -753,13 +753,23 @@ kbd {
   position: sticky;
   z-index: 2;
   top: 0;
-  padding: 10px 0 5px;
   background: var(--canvas);
   font-size: 12px;
   font-weight: 600;
-  margin: 0 0 6px;
-  gap: 6px;
+  margin: 0;
+  padding-block: 3px;
 }
+.execution-toggle {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 6px;
+  padding: 7px 5px;
+}
+.execution-toggle .icon-next { margin-left: auto; width: 14px; height: 14px; transition: transform 140ms ease; }
+.execution-toggle[aria-expanded='true'] .icon-next { transform: rotate(90deg); }
+.execution-toggle .current-tag { margin-left: 4px; }
+.execution-heading:has([aria-expanded='true']) { margin-bottom: 6px; }
 .execution-heading .count { color: var(--muted); font-weight: 500; }
 .execution-group + .execution-group { margin-top: 8px; }
 .execution-group .agent-branch + .agent-branch { margin-top: 8px; }
@@ -781,7 +791,7 @@ kbd {
   .view-option { padding-inline: 7px; }
   .view-total { white-space: normal; text-align: right; }
   .execution-group [data-kind='agent'] { padding: 8px; }
-  .execution-group .current-tag { display: none; }
+  .execution-group .topo-node .current-tag { display: none; }
 }
 .icon-working circle { stroke: none; fill: currentColor; }
 @media (prefers-reduced-motion: no-preference) {

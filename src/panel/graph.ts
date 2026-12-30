@@ -21,7 +21,9 @@ export function renderGraphView(
   onSelect: (id: string) => void,
   expanded: Set<string>,
   onToggle: (group: string, open: boolean, parent: string, selected: boolean) => void,
-  explicitWorkspace: boolean
+  explicitWorkspace: boolean,
+  openStates: ReadonlySet<TopologyNode['state']>,
+  toggleState: (status: TopologyNode['state'], key: string) => void
 ): { view: HTMLElement; disconnect: () => void } {
   const view = el('div', 'graph-view')
   // Automatic workspace focus is not a request to select all of its agents.
@@ -184,14 +186,22 @@ export function renderGraphView(
       group.push(agent)
       groups.set(agent.state, group)
     }
-    for (const group of groups.values()) {
-      const state = group[0]!.state
+    for (const [state, group] of groups) {
+      const open = openStates.has(state)
+      const key = 'execution:' + state
+      const label = state === 'attention' ? '待处理' : stateLabel(state)
       const section = el('section', 'execution-group')
       const heading = el('h3', 'execution-heading')
-      heading.append(icon(state), el('span', undefined, state === 'attention' ? '待处理' : stateLabel(state)),
-        el('span', 'count', String(group.length)))
+      const toggle = button(key, 'execution-toggle', (open ? '收起' : '展开') + label, () => toggleState(state, key))
+      toggle.setAttribute('aria-expanded', String(open))
+      toggle.append(icon(state), el('span', undefined, label), el('span', 'count', String(group.length)))
+      if (!open && group.some(agent => agent.isFocusedSession)) {
+        toggle.append(el('span', 'current-tag', '当前'))
+      }
+      toggle.append(icon('next'))
+      heading.append(toggle)
       section.append(heading)
-      for (const agent of group) section.append(renderBranch(agent))
+      if (open) for (const agent of group) section.append(renderBranch(agent))
       list.append(section)
     }
     scroll.append(list)

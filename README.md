@@ -19,7 +19,7 @@ Review the requested access in Orca, then open the plugin in the right sidebar. 
 ## Choose a view
 
 - **拓扑 (Topology)** keeps projects and workspaces visible. No-project chats connect directly to a host-specific group.
-- **全局执行 (Global execution)** lists parent sessions across workspaces, with attention first, then working, ended, idle and historical sessions. Each group is ordered by recent activity. The first line shows the session title, followed by its origin and available execution metadata. Child timelines stay under their own parent.
+- **全局执行 (Global execution)** lists parent sessions across workspaces, with attention first, then working, ended, idle and historical sessions. Only the running group starts expanded. Click a status heading to toggle it; the panel keeps your choices across refreshes and view switches. Press **F** to reveal the current chat. Each group is ordered by recent activity. The first line shows the session title, followed by its origin and available execution metadata. Child timelines stay under their own parent.
 
 Switching views keeps the selected conversation, status filter, history setting and expanded child groups. Click an ancestor in the detail breadcrumb to return to its topology. The moving dots respect reduced-motion settings.
 

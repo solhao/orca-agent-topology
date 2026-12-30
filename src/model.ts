@@ -706,12 +706,21 @@ export function computeEdgePath(from: RectBox, to: RectBox, stacked = false): st
   return `${start}${bend} V ${end - dy} Q ${mid} ${end} ${mid + r} ${end} H ${to.x}`
 }
 
-export function navigateGraphKey(graph: TopologyGraph, currentId: string | null, key: string): string | null {
+export function navigateGraphKey(
+  graph: TopologyGraph, currentId: string | null, key: string, openStates?: ReadonlySet<VisualState>
+): string | null {
   if (graph.nodes.length === 0) return null
+  // A child belongs to its parent's status group, regardless of its own state.
+  const visible = (node: TopologyNode) =>
+    !graph.execution || !openStates || (!!node.agent && openStates.has(node.agent.state))
   const current = currentId ? graph.nodeById.get(currentId) : undefined
-  if (!current) return (graph.execution ? graph.columns[2] : graph.nodes)[0]?.id ?? null
+  if (!current && !graph.execution) return graph.nodes[0]?.id ?? null
+  if (!current || !visible(current)) {
+    const list = graph.columns[2].filter(visible)
+    return (key === 'End' || key === 'ArrowUp' ? list.at(-1) : list[0])?.id ?? null
+  }
 
-  const layerNodes = graph.columns[current.layer]
+  const layerNodes = graph.execution ? graph.columns[current.layer].filter(visible) : graph.columns[current.layer]
   const indexInLayer = layerNodes.findIndex((node) => node.id === current.id)
 
   if (key === 'ArrowDown') {
