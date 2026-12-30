@@ -25,7 +25,7 @@ function chatId(session: string): string {
 function openAgent({ tab, ws, meta }: Binding, now: number): AgentRecord {
   const turn = meta.turn
   return {
-    id: chatId(tab.session), workspaceId: ws.id, projectId: ws.projectId, agentKind: meta.provider,
+    id: chatId(tab.session), tabState: true, workspaceId: ws.id, projectId: ws.projectId, agentKind: meta.provider,
     title: tab.title ?? meta.name ?? meta.lastPrompt ?? '新会话',
     sessionId: meta.nativeSessionId ?? tab.session, orcaSessionId: tab.session,
     modelName: meta.modelName, effort: meta.effort, branch: ws.branch,
@@ -80,6 +80,7 @@ export function bindChats(
       agent.title = binding.tab.title ?? meta.name ?? agent.title
       if (agent.isHistoryOnly || (!agent.rawState && chat.rawState) ||
           (chat.stateStartedAt !== null && chat.stateStartedAt > (agent.stateStartedAt ?? 0) && agent.state !== 'attention')) {
+        agent.tabState = true
         agent.state = chat.state
         agent.rawState = chat.rawState
         agent.stateStartedAt = chat.stateStartedAt

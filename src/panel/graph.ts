@@ -1,12 +1,11 @@
 import {
-  childStateLabel,
   formatClockTime,
   formatDuration,
   timelineGroups,
   collectLineageIds,
   computeEdgePath,
   formatRelativeTime,
-  stateLabel,
+  nodeStatus,
   type RectBox,
   type TopologyGraph,
   type TopologyNode
@@ -46,7 +45,7 @@ export function renderGraphView(
   function renderNode(node: TopologyNode): HTMLButtonElement {
     const selected = selectedId === node.id
     const focused = node.isFocusedSession || (node.kind === 'workspace' && node.focused)
-    const status = node.workspace?.historyOnly ? '历史工作区' : node.child ? childStateLabel(node.child.state) : stateLabel(node.state, node.rawState)
+    const status = nodeStatus(node)
     const relative = (at: number) => node.updatedAt ? formatRelativeTime(node.updatedAt, at) : ''
     const parent = node.parentId ? graph.nodeById.get(node.parentId) : null
     const branch = node.branch === parent?.branch ? null : node.branch
@@ -73,7 +72,9 @@ export function renderGraphView(
       btn.append(mark)
     }
     const row = el('span', 'node-state')
-    row.append(icon(node.state), el('span', 'state-text', status))
+    const failed = node.child?.state === 'failed' || (node.state === 'done' && status === '失败')
+    row.classList.toggle('failed', failed)
+    row.append(icon(failed ? 'attention' : node.state), el('span', 'state-text', status))
     if (node.child) {
       const child = node.child
       const elapsed = el('span', 'child-elapsed')
@@ -92,7 +93,11 @@ export function renderGraphView(
     const count = graph.childrenById.get(node.id)?.length ?? 0
     let meta = node.project?.threadGroup ? `${count} agent` : `${count} 工作区`
     if (node.agent) meta = node.modelLabel ?? node.engineLabel ?? ''
-    if (node.kind === 'agent' && count) meta = [meta, count + ' subagent'].filter(Boolean).join(' · ')
+    if (node.kind === 'agent' && count) {
+      const children = node.agent?.subagents ?? []
+      const running = children.filter(c => c.state === 'working').length
+      meta = [running ? running + '/' + count + ' 运行中' : count + ' subagent', meta].filter(Boolean).join(' · ')
+    }
     if (node.child) {
       const time = node.child.startedAt ? formatClockTime(node.child.startedAt).slice(0, 5) : ''
       meta = [time, node.modelLabel].filter(Boolean).join(' · ')

@@ -23,7 +23,7 @@ Review the requested access in Orca, then open the plugin in the right sidebar. 
 - **Inspect a subagent.** Active and waiting subagents appear individually in start-time order. Consecutive finished entries collapse into a group that flags failures. Expand a group and select a node to read its replies, tool names, outcomes, and durations. A resumed subagent reappears as a separate node.
 - **Read without losing your place.** User messages appear on the right and replies on the left. Scroll up to pause automatic scrolling, or jump to the latest message to resume it. On narrow panels, go back to the graph to return to the same position.
 
-The graph uses a fourth column for subagents when there is room, or nests their timeline under the parent agent. Status counts refer to parent agents only.
+The graph uses a fourth column for subagents when there is room, or nests their timeline under the parent agent. Status counts refer to parent agents only. “已结束” means the execution ended, not that you marked the thread as done. The detail header shows current tool names or recorded turn durations when available. Its subagent breakdown links to a failed child; the peak counts overlapping lifetimes (including waits), and is omitted for incomplete timing data. Failure text is retrieved only for the selected child, never added to graph snapshots.
 
 ## Keyboard shortcuts
 

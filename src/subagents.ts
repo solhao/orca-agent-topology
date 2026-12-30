@@ -121,9 +121,12 @@ export function readChildJournal(
   }
   if (request.before === undefined && typeof block.lastMessage === 'string') {
     const summary = clean(block.lastMessage)
-    if (summary && !items.some(item => item.kind === 'assistant' && item.text.startsWith(summary))) {
-      items.push({ id: 'summary:' + child.id, timestamp: block.settledAt ?? 0, kind: 'summary',
-        text: summary.slice(0, 2400), truncated: summary.length > 2400 })
+    const match = items.find(item => item.kind === 'assistant' && item.text === summary)
+    if (match && block.state === 'failed') match.kind = 'failure'
+    if (summary && !match) {
+      items.push({ id: 'summary:' + child.id, timestamp: block.settledAt ?? 0,
+        kind: block.state === 'failed' ? 'failure' : 'summary',
+        text: summary.slice(0, 2400).replace(/[\uD800-\uDBFF]$/, ''), truncated: summary.length > 2400 })
     }
   }
   return {

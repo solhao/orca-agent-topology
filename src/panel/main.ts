@@ -1,6 +1,7 @@
 import {
   breadcrumbPath,
-  childStateLabel,
+  nodeStatus,
+  summarizeChildren,
   buildTopologyGraph,
   eventsForNode,
   formatClockTime,
@@ -279,7 +280,7 @@ function renderTopBar(snapshot: TopologySnapshot | null, graph: TopologyGraph | 
   const filters = el('div', 'filters')
   filters.setAttribute('role', 'group')
   filters.setAttribute('aria-label', '按状态筛选')
-  const labels = { working: '运行中', attention: '待处理', done: '已完成' }
+  const labels = { working: '运行中', attention: '待处理', done: '已结束' }
   for (const kind of ['working', 'attention', 'done'] as const) {
     const count = snapshot?.counts[kind] ?? 0
     if (count >= 100) filters.classList.add('dense')
@@ -361,7 +362,10 @@ function renderMessageCard(item: SessionTimelineItem, now: number): HTMLElement 
   const head = el('div', 'message-head')
   const clock = el('span', 'timeline-card-time', item.timestamp > 0 ? formatClockTime(item.timestamp) : '—')
   if (item.timestamp > 0) bindTime(clock, now, at => formatRelativeTime(item.timestamp, at), 'title')
-  if (item.kind === 'summary' || (isUser && details.current?.request.child)) {
+  if (item.kind === 'failure') {
+    card.classList.add('failure-reason')
+    head.append(el('span', 'message-role', '失败原因'))
+  } else if (item.kind === 'summary' || (isUser && details.current?.request.child)) {
     head.append(el('span', 'message-role', isUser ? '任务' : '结果摘要'))
   }
   head.append(clock)
@@ -517,8 +521,9 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
   }
   titleRow.append(title)
   const badge = el('span', `state-badge ${selected.state}`)
-  badge.append(icon(selected.state))
-  badge.append(el('span', undefined, selected.workspace?.historyOnly ? '历史工作区' : child ? childStateLabel(child.state) : stateLabel(selected.state, selected.rawState)))
+  const status = nodeStatus(selected)
+  badge.classList.toggle('failed', status === '失败')
+  badge.append(icon(status === '失败' ? 'attention' : selected.state), el('span', undefined, status))
   titleRow.append(badge)
   header.append(titleRow)
 
@@ -565,17 +570,23 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
     if (tokens) addChip('Token', tokens, true)
   } else if (selected.agent) {
     const agent = selected.agent
-    const started = agent.stateStartedAt
+    const started = agent.state === 'working' && agent.turn?.endedAt === null
+      ? agent.turn.startedAt : agent.stateStartedAt
+    if ((agent.state === 'done' || agent.isHistoryOnly) && agent.turn?.durationMs != null) {
+      addChip('本轮耗时', formatDuration(agent.turn.durationMs) ?? '—')
+    }
     if ((agent.state === 'working' || agent.state === 'attention') && started) {
       addChip('已持续', at => formatDuration(at - started) ?? '刚刚')
     }
+    if (agent.state === 'working' && agent.turn?.tool) addChip('当前工具', agent.turn.tool, true)
     const tokenText = formatTokens(agent.totalTokens)
     if (tokenText) {
       addChip('Token', tokenText, true)
     }
-    if (agent.outcome && agent.outcome !== 'success') {
-      const outcomeText = outcomeLabel(agent.outcome)
-      if (outcomeText) addChip('结果', outcomeText)
+    const outcome = agent.outcome ?? agent.turn?.outcome
+    if (outcome && outcome !== 'success' && (agent.isHistoryOnly || agent.state === 'done')) {
+      const outcomeText = outcomeLabel(outcome)
+      if (outcomeText && outcomeText !== status) addChip('结果', outcomeText)
     }
   } else if (selected.workspace) {
     const childAgents = graph.childrenById.get(selected.id) ?? []
@@ -603,6 +614,29 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
     header.append(metaGrid)
   }
 
+  if (!child && selected.agent?.subagents?.length) {
+    const children = selected.agent.subagents
+    const stats = summarizeChildren(children)
+    const line = el('div', 'run-summary')
+    line.append(el('strong', undefined, children.length + ' subagent'))
+    for (const [key, label] of [['working','运行中'],['waiting','待处理'],['ended','已结束'],['unknown','未知']] as const) {
+      if (stats[key]) line.append(el('span', key, label + ' ' + stats[key]))
+    }
+    if (stats.failed) {
+      const last = graph.childrenById.get(selected.id)?.filter(n => n.child?.state === 'failed').at(-1)
+      if (last) {
+        const jump = button('failed-child', 'failed text-btn', '查看最近启动的失败 subagent', () => selectNode(last.id, true))
+        jump.textContent = '失败 ' + stats.failed
+        line.append(jump)
+      }
+    }
+    if (stats.peak !== null && stats.peak > 1) {
+      const peak = el('span', 'peak', '并发峰值 ' + stats.peak)
+      peak.title = '按当前会话中 subagent 的起止时间计算，含等待时间'
+      line.append(peak)
+    }
+    header.append(line)
+  }
   if (!child && selected.agent?.taskTitle) {
     const taskBox = el('div', 'task-banner')
     taskBox.title = selected.agent.taskTitle
@@ -646,6 +680,9 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
       if (!state.detailOpen) feedMeta.append(el('span', 'read-only', '只读'))
       pane.append(feedMeta)
       for (const msg of messages) timelineScroll.append(renderMessageCard(msg, now))
+      if (child?.state === 'failed' && !messages.some(m => m.kind === 'failure')) {
+        timelineScroll.append(el('div', 'section-caption', 'Orca 未记录可见的失败原因。'))
+      }
       if (selected.state === 'working' && !detailFailed) {
         const working = el('div', 'chat-working')
         working.append(icon('working'), el('span', undefined, '正在处理，回复将自动同步'))
@@ -655,7 +692,8 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
       timelineScroll.append(el('div', 'feed-loading', '正在读取会话实况…'))
     } else if (!detailFailed) {
       const waiting = selected.state === 'working' && details.current
-      const hint = child && !waiting ? 'Orca 未保留这个 subagent 的可见回复或工具记录。'
+      const hint = child?.state === 'failed' ? 'Orca 未记录可见的失败原因。'
+        : child && !waiting ? 'Orca 未保留这个 subagent 的可见回复或工具记录。'
         : selected.isHistoryOnly ? '这条历史会话没有保留本地对话正文。'
         : waiting ? '有新回复时会自动显示在这里。' : '会话尚未产生消息，或本地没有可读取的对话记录。'
       timelineScroll.append(emptyState(waiting ? '等待回复' : '暂无对话记录', hint))
@@ -682,7 +720,7 @@ function renderDetailPane(snapshot: TopologySnapshot, graph: TopologyGraph, now:
         }
         left.append(meta)
         const rightWrap = el('div', 'child-row-right')
-        const rightText = [stateLabel(child.state, child.rawState), child.modelLabel ?? child.engineLabel]
+        const rightText = [nodeStatus(child), child.modelLabel ?? child.engineLabel]
           .filter(Boolean)
           .join(' · ')
         rightWrap.append(el('span', 'node-role', rightText), icon('next'))

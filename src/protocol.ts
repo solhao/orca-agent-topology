@@ -48,7 +48,17 @@ export interface WorkspaceRecord {
   lastActivityAt: number | null
 }
 
+export interface TurnInfo {
+  startedAt: number
+  endedAt: number | null
+  durationMs: number | null
+  outcome: string | null
+  tool: string | null
+}
+
 export interface AgentRecord {
+  turn?: TurnInfo
+  tabState?: boolean
   id: string
   workspaceId: string
   projectId: string
@@ -122,7 +132,7 @@ export interface TopologySnapshot {
 export interface SessionTimelineItem {
   id: string
   timestamp: number
-  kind: 'user' | 'assistant' | 'tool' | 'summary'
+  kind: 'user' | 'assistant' | 'tool' | 'summary' | 'failure'
   ordinal?: number
   text: string
   truncated: boolean

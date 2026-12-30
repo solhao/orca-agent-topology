@@ -700,3 +700,19 @@ kbd {
 @container graph (min-width: 660px) {
   .with-children .direct-chats .agent-branch > .topo-node { grid-column: 1 / 3; }
 }
+
+.run-summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--canvas);
+  font-size: 11.5px;
+}
+.run-summary .working { color: var(--green-ink); }
+.run-summary .waiting, .run-summary .failed, .state-badge.failed, .failure-reason .message-role { color: var(--attention); }
+.run-summary .failed { padding: 0; }
+.run-summary .peak { color: var(--muted); }
+.timeline-scroll .failure-reason { border-left: 3px solid var(--attention); }

@@ -109,7 +109,7 @@ export function stateLabel(state: VisualState, rawState?: RawAgentState | RawWor
     return '等你处理'
   }
   if (state === 'working') return '运行中'
-  if (state === 'done') return '已完成'
+  if (state === 'done') return '已结束'
   if (state === 'history') return '历史会话'
   return '空闲'
 }
@@ -260,7 +260,7 @@ function summarizeCounts(counts: NodeSummaryCounts): string | null {
   const parts: string[] = []
   if (counts.attention > 0) parts.push(`${counts.attention} 等你`)
   if (counts.working > 0) parts.push(`${counts.working} 在跑`)
-  if (counts.done > 0) parts.push(`${counts.done} 已完`)
+  if (counts.done > 0) parts.push(`${counts.done} 已结束`)
   if (parts.length === 0 && counts.history > 0) parts.push(`${counts.history} 历史`)
   return parts.length > 0 ? parts.join(' · ') : null
 }
@@ -533,6 +533,45 @@ export function buildTopologyGraph(snapshot: TopologySnapshot, options: BuildOpt
 export function childStateLabel(state: SubagentRecord['state']): string {
   return { working: '运行中', blocked: '需处理', waiting: '等待中', completed: '已完成',
     idle: '已空闲', failed: '失败', stopped: '已停止', unverifiable: '状态未知' }[state]
+}
+
+export function nodeStatus(node: TopologyNode): string {
+  if (node.workspace?.historyOnly) return '历史工作区'
+  if (node.child) return childStateLabel(node.child.state)
+  if (node.agent && node.state === 'done') {
+    const outcome = node.agent.outcome ?? node.agent.turn?.outcome
+    if (outcome && outcome !== 'success') return outcomeLabel(outcome) ?? '已结束'
+  }
+  return stateLabel(node.state, node.rawState)
+}
+
+// Count open intervals, not CPU time. A finish and start at the same
+// millisecond do not overlap. With incomplete timestamps omit the peak.
+export function summarizeChildren(children: readonly SubagentRecord[]) {
+  let working = 0, waiting = 0, failed = 0, ended = 0, unknown = 0
+  let complete = true
+  const changes: [number, number][] = []
+  for (const c of children) {
+    if (c.state === 'working') working++
+    else if (childActive(c)) waiting++
+    else if (c.state === 'failed') failed++
+    else if (c.state === 'unverifiable') unknown++
+    else ended++
+    if (!c.startedAt || c.state === 'unverifiable' ||
+        (!childActive(c) && (c.settledAt === null || c.settledAt < c.startedAt))) {
+      complete = false
+      continue
+    }
+    if (c.settledAt === c.startedAt) continue
+    changes.push([c.startedAt, 1])
+    if (c.settledAt !== null) changes.push([c.settledAt, -1])
+  }
+  let open = 0, peak = 0
+  if (complete) for (const [_, change] of changes.sort((a,b) => a[0] - b[0] || a[1] - b[1])) {
+    open += change
+    peak = Math.max(peak, open)
+  }
+  return { working, waiting, failed, ended, unknown, peak: complete ? peak : null }
 }
 
 export function childActive(child: SubagentRecord): boolean {

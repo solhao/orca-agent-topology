@@ -1,3 +1,4 @@
+import { ExecutionIndex } from './execution.ts'
 import { bindChats, isThreadHome } from './chats.ts'
 import type { Disposable, HostCallError, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
@@ -98,6 +99,29 @@ async function forEachConcurrent<T>(
   await Promise.all(runners)
 }
 
+function countAgents(agents: AgentRecord[], projects: number, workspaces: number): SnapshotCounts {
+  const counts: SnapshotCounts = {
+    working: 0,
+    attention: 0,
+    done: 0,
+    history: 0,
+    projects,
+    workspaces,
+    liveAgents: 0
+  }
+  for (const agent of agents) {
+    if (agent.isHistoryOnly) {
+      counts.history += 1
+    } else {
+      counts.liveAgents += 1
+      if (agent.state === 'working') counts.working += 1
+      else if (agent.state === 'attention') counts.attention += 1
+      else if (agent.state === 'done') counts.done += 1
+    }
+  }
+  return counts
+}
+
 export default function activate(orca: OrcaWorkerApi) {
   return activateWithFocus(orca, readLocalActiveFocus)
 }
@@ -110,6 +134,7 @@ export function activateWithFocus(
   const disposables: Disposable[] = []
   const directory = new AgentDirectory()
   const childIndex = new SubagentIndex()
+  const executionIndex = new ExecutionIndex()
   let journalTimer: ReturnType<typeof setTimeout> | null = null
   const workspaceToProject = new Map<string, string>()
   let timeline: TimelineEvent[] = []
@@ -166,17 +191,36 @@ export function activateWithFocus(
     schedulePush()
   }
 
-  async function enrichChildren(agents: AgentRecord[], force: boolean): Promise<AgentRecord[]> {
+  async function enrichExecution(agents: AgentRecord[], force: boolean): Promise<AgentRecord[]> {
     const ids = agents.flatMap(a => a.orcaSessionId ? [a.orcaSessionId] : [])
     if (!ids.length) return agents
-    const roster = await withJournal(db => childIndex.read(db, ids, force))
-    if (!roster) return agents
+    const journal = await withJournal(db => {
+      const roster = childIndex.read(db, ids, force)
+      // Older journal schemas may lack turn_item_id. The roster and
+      // isolated conversations must remain usable without turn metrics.
+      try {
+        return { roster, turns: executionIndex.read(db, ids, force) }
+      } catch { return { roster, turns: null } }
+    })
+    if (!journal) return agents
+    const { roster, turns } = journal
     let changed = false
     const next = agents.map(agent => {
       const subagents = agent.orcaSessionId ? roster.get(agent.orcaSessionId) : undefined
-      if (agent.subagents === subagents || JSON.stringify(agent.subagents) === JSON.stringify(subagents)) return agent
+      const turn = agent.orcaSessionId ? turns?.get(agent.orcaSessionId) : undefined
+      if ((agent.subagents === subagents || JSON.stringify(agent.subagents) === JSON.stringify(subagents)) &&
+          (turn === agent.turn || JSON.stringify(turn) === JSON.stringify(agent.turn))) return agent
       changed = true
       const updated = { ...agent }
+      if (turn) {
+        updated.turn = turn
+        const at = turn.endedAt ?? turn.startedAt
+        if (agent.tabState && at >= (agent.stateStartedAt ?? 0)) {
+          updated.state = updated.rawState = turn.endedAt === null ? 'working' : 'done'
+          updated.stateStartedAt = updated.updatedAt = at
+          updated.outcome = turn.outcome
+        }
+      } else delete updated.turn
       if (subagents) updated.subagents = subagents
       else delete updated.subagents
       return updated
@@ -184,13 +228,13 @@ export function activateWithFocus(
     return changed ? next : agents
   }
 
-  async function checkChildren(): Promise<void> {
+  async function checkExecution(): Promise<void> {
     const base = latest
     if (!base || disposed || snapshotInFlight) return
-    const agents = await enrichChildren(base.agents, false)
+    const agents = await enrichExecution(base.agents, false)
     if (disposed || base !== latest || snapshotInFlight || agents === base.agents) return
     directory.commit(agents)
-    latest = { ...base, generatedAt: nextTimestamp(), agents }
+    latest = { ...base, generatedAt: nextTimestamp(), agents, counts: countAgents(agents, base.counts.projects, base.counts.workspaces) }
     broadcast(latest)
   }
 
@@ -480,7 +524,9 @@ export function activateWithFocus(
       const listed = listedByWorkspace.get(localWs.id)
       if (listed) {
         const items = listed.slice()
-        includeActiveChat(items, localFocus)
+        if (!tabs.some(tab => tab.session === localFocus?.orcaSessionId && tab.worktreeId === localFocus.worktreeId)) {
+          includeActiveChat(items, localFocus)
+        }
         listedByWorkspace.set(localWs.id, items)
       }
     }
@@ -518,7 +564,7 @@ export function activateWithFocus(
     }
 
     try {
-      agents = await enrichChildren(agents, true)
+      agents = await enrichExecution(agents, true)
     } catch {
       for (const agent of agents) {
         const previous = directory.get(agent.id)
@@ -546,25 +592,7 @@ export function activateWithFocus(
       schedulePush()
     }
     directory.commit(agents)
-    const counts: SnapshotCounts = {
-      working: 0,
-      attention: 0,
-      done: 0,
-      history: 0,
-      projects: projects.length,
-      workspaces: workspaces.length,
-      liveAgents: 0
-    }
-    for (const agent of agents) {
-      if (agent.isHistoryOnly) {
-        counts.history += 1
-      } else {
-        counts.liveAgents += 1
-        if (agent.state === 'working') counts.working += 1
-        else if (agent.state === 'attention') counts.attention += 1
-        else if (agent.state === 'done') counts.done += 1
-      }
-    }
+    const counts = countAgents(agents, projects.length, workspaces.length)
 
     lastTabsSig = tabsSig
     lastFocusSig = focusSignature(finalFocus)
@@ -623,7 +651,7 @@ export function activateWithFocus(
     orca.panels.handle('topology.sync', async ({ since }) => {
       if (!latest || Date.now() - lastScanAt >= 15_000) return buildSnapshot()
       await checkFocus()
-      await checkChildren().catch(() => {}) // Full scans surface persistent journal errors.
+      await checkExecution().catch(() => {}) // Full scans surface persistent journal errors.
       return latest.generatedAt > since ? latest : null
     })
   )
@@ -684,7 +712,7 @@ export function activateWithFocus(
       if (disposed || journalTimer || !latest) return
       journalTimer = setTimeout(() => {
         journalTimer = null
-        void checkChildren().catch(() => {}) // Reconcile again on the next visible sync.
+        void checkExecution().catch(() => {}) // Reconcile again on the next visible sync.
       }, 350)
     }),
     watchLocalFocus(() => {
