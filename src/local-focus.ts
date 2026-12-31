@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs'
-import { homedir, platform } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { readChildJournal } from './subagents.ts'
 import type { SessionDetailRequest, SessionDetailResponse, SessionTimelineItem } from './protocol.ts'
@@ -48,19 +47,12 @@ async function readDatabase<T>(file: string, read: (db: DatabaseSync) => T): Pro
   }
 }
 
-function resolveOrcaDataDir(): string | null {
+export function resolveOrcaDataDir(): string | null {
   if (process.env.ORCA_AGENT_TOPOLOGY_DISABLE_LOCAL_DB === '1') return null
-  const home = homedir()
-  const os = platform()
-  if (os === 'darwin') {
-    return join(home, 'Library', 'Application Support', 'orca')
-  }
-  if (os === 'win32') {
-    const appData = process.env.APPDATA
-    return appData ? join(appData, 'orca') : join(home, 'AppData', 'Roaming', 'orca')
-  }
-  const xdg = process.env.XDG_CONFIG_HOME
-  return xdg ? join(xdg, 'orca') : join(home, '.config', 'orca')
+  const explicit = process.env.ORCA_USER_DATA_PATH?.trim()
+  // Require the host-supplied user data directory so a non-default Orca
+  // instance never silently falls back to another instance's databases.
+  return explicit && isAbsolute(explicit) ? explicit : null
 }
 
 function resolveActiveProfileDir(dataDir: string): string {
@@ -512,27 +504,45 @@ export function readJournal(db: DatabaseSync, request: SessionDetailRequest): Se
   }
 
   // Scope before LIMIT so child bursts cannot displace the parent's own replies.
-  const rows = db.prepare(
+  // Scan backwards in batches until 60 displayable messages are collected so
+  // empty, image-only, internal-markup-only or directive rows do not starve the feed.
+  const PARENT_PAGE_SIZE = 60
+  const PARENT_BATCH_SIZE = 100
+  const browserCompleteRe = /^::browser-complete\{title="(?:[^"\\\r\n]|\\.)*"\}$/
+  const stmt = db.prepare(
     `SELECT item_id, message_role, payload_json, ordinal
      FROM journal_items JOIN journal_chat_state USING (session_id, epoch)
      WHERE session_id = ? AND hidden = 0 AND root = 1 AND producer_agent_id IS NULL
        AND producer_parent_ref IS NULL AND kind = 'message'
-       AND message_role IN ('user', 'assistant')
-     ORDER BY ordinal DESC LIMIT 60`
-  ).all(meta.orcaSessionId)
-  const items: SessionTimelineItem[] = []
-  for (const row of rows.reverse()) {
-    const payload = parseJson<{ observedAt?: number; body?: { blocks?: unknown } }>(row.payload_json)
-    const text = extractMessageText(payload?.body?.blocks)
-    if (!text) continue
-    items.push({
-      id: typeof row.item_id === 'string' ? row.item_id : `j-${row.ordinal}`,
-      timestamp: typeof payload?.observedAt === 'number' ? payload.observedAt : 0,
-      kind: row.message_role === 'user' ? 'user' : 'assistant',
-      text: prefix(text, 2400),
-      truncated: text.length > 2400
-    })
+       AND message_role IN ('user', 'assistant') AND ordinal < ?
+     ORDER BY ordinal DESC LIMIT ?`
+  )
+  const collected: SessionTimelineItem[] = []
+  let before = Number.MAX_SAFE_INTEGER
+  while (collected.length < PARENT_PAGE_SIZE) {
+    const batch = stmt.all(meta.orcaSessionId, before, PARENT_BATCH_SIZE)
+    if (!batch.length) break
+    for (const row of batch) {
+      const payload = parseJson<{ observedAt?: number; body?: { blocks?: unknown } }>(row.payload_json)
+      const text = extractMessageText(payload?.body?.blocks)
+      if (!text) continue
+      const isUser = row.message_role === 'user'
+      if (!isUser && browserCompleteRe.test(text)) continue
+      collected.push({
+        id: typeof row.item_id === 'string' ? row.item_id : `j-${row.ordinal}`,
+        timestamp: typeof payload?.observedAt === 'number' ? payload.observedAt : 0,
+        kind: isUser ? 'user' : 'assistant',
+        text: prefix(text, 2400),
+        truncated: text.length > 2400
+      })
+      if (collected.length >= PARENT_PAGE_SIZE) break
+    }
+    if (batch.length < PARENT_BATCH_SIZE) break
+    const lastOrdinal = Number(batch[batch.length - 1]!.ordinal)
+    if (!Number.isFinite(lastOrdinal) || lastOrdinal >= before) break
+    before = lastOrdinal
   }
+  const items = collected.reverse()
   return {
     agentId, sessionId: meta.nativeSessionId ?? sessionId, orcaSessionId: meta.orcaSessionId,
     source: 'journal', modelName: meta.modelName, effort: meta.effort, items

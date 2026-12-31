@@ -136,11 +136,17 @@ export class AgentDirectory {
     parents: readonly HistoryParent[] = []
   ): AgentRecord[] {
     const byWorkspace = new Map(workspaces.map(ws => [ws.id, ws]))
-    const history = new Map(sessions.map(session => [session.sessionId, session]))
+    // Isolate history lookups by execution host first, then match session IDs.
+    const hostKey = (hostId: string | null | undefined) => hostId ?? 'local'
+    const historyKey = (hostId: string | null | undefined, sessionId: string) =>
+      JSON.stringify([hostKey(hostId), sessionId])
+    const history = new Map(sessions.map(session => [historyKey(session.hostId, session.sessionId), session]))
     const agents = new Map<string, AgentRecord>()
     const matched = new Set<Observation>()
     const closed = (obs: Observation): boolean => {
-      const session = obs.sessionId ? history.get(obs.sessionId) : undefined
+      if (!obs.sessionId || !obs.workspaceId) return false
+      const ws = byWorkspace.get(obs.workspaceId)
+      const session = history.get(historyKey(ws?.hostId, obs.sessionId))
       return !!session && session.workspaceId === obs.workspaceId && !session.running && session.updatedAt >= obs.timestamp
     }
     const bySession = new Map<string, Observation>()
@@ -165,10 +171,11 @@ export class AgentDirectory {
       const sessionId = item?.sessionId ?? obs?.sessionId ?? entry?.sessionId ?? parent?.nativeSessionId ?? parent?.orcaSessionId ?? null
       const terminalId = item?.terminalId ?? obs?.terminalId ?? null
       const paneKey = obs?.paneKey ?? null
-      const id = agentId(ws.id, sessionId, sharedTerminal ? null : terminalId, paneKey, index)
+      const id = agentId(ws.id, parent ? parent.orcaSessionId : sessionId, sharedTerminal ? null : terminalId, paneKey, index)
       if (agents.has(id)) return
-      const candidate = entry ?? (!parent && sessionId ? history.get(sessionId) : undefined)
-      const session = candidate && (!candidate.workspaceId || ws.id === candidate.workspaceId) ? candidate : null
+      const candidate = entry ?? (!parent && sessionId ? history.get(historyKey(ws.hostId, sessionId)) : undefined)
+      const session = candidate && hostKey(ws.hostId) === hostKey(candidate.hostId) &&
+        (!candidate.workspaceId || ws.id === candidate.workspaceId) ? candidate : null
       const agentKind = item?.agent ?? session?.agent ?? obs?.agentKind ?? parent?.provider ?? null
       const isLive = Boolean(item || obs || session?.running)
       const newerEvent = obs && (!item || obs.stateStartedAt >= item.stateStartedAt) ? obs : null
@@ -240,7 +247,7 @@ export class AgentDirectory {
     for (const [key, obs] of this.observations) {
       if (matched.has(obs)) continue
       const ws = obs.workspaceId ? byWorkspace.get(obs.workspaceId) : null
-      const session = obs.sessionId ? history.get(obs.sessionId) : null
+      const session = obs.sessionId ? history.get(historyKey(ws?.hostId, obs.sessionId)) : null
       const scanned = ws && listed.get(ws.id)
       // An event can lead a scan. Keep that evidence until a newer, conclusive
       // scan shows the terminal closed, reused, or the session moved to history.
@@ -260,7 +267,8 @@ export class AgentDirectory {
     let total = 0
     for (const session of sessions) {
       const ws = session.workspaceId ? byWorkspace.get(session.workspaceId) : null
-      if (!ws || agents.has(agentId(ws.id, session.sessionId, null, null))) continue
+      if (!ws || hostKey(ws.hostId) !== hostKey(session.hostId) ||
+          agents.has(agentId(ws.id, session.sessionId, null, null))) continue
       if (!session.running) {
         const count = perWorkspace.get(ws.id) ?? 0
         if (count >= MAX_HISTORY_PER_WORKSPACE || total >= MAX_HISTORY_TOTAL) continue
@@ -269,15 +277,20 @@ export class AgentDirectory {
       }
       add(ws, { session })
     }
-    // Retain exact Orca IDs, not a best guess based on a title or shared terminal.
-    const known = new Set([...agents.values()].filter(a => !hostIsRemote(byWorkspace.get(a.workspaceId)!)).map(a => a.sessionId))
+    // Deduplicate history parents by Orca session ID so distinct Orca branches
+    // sharing a native session ID are preserved; bindChats merges exact matches.
+    const knownOrca = new Set<string>()
+    for (const a of agents.values()) {
+      if (hostIsRemote(byWorkspace.get(a.workspaceId)!)) continue
+      if (a.orcaSessionId) knownOrca.add(a.orcaSessionId)
+      if (a.sessionId) knownOrca.add(a.sessionId)
+    }
     for (const parent of parents) {
-      if (known.has(parent.orcaSessionId) || (parent.nativeSessionId && known.has(parent.nativeSessionId))) continue
+      if (knownOrca.has(parent.orcaSessionId)) continue
       const ws = historyWorkspace(workspaces, parent.worktreeId)
       if (!ws) continue
-      const sessionId = parent.nativeSessionId ?? parent.orcaSessionId
       add(ws, { parent })
-      known.add(sessionId)
+      knownOrca.add(parent.orcaSessionId)
     }
     const tracked = new Set(agents.keys())
     for (const obs of this.observations.values()) tracked.add(obs.agentId)
@@ -296,7 +309,10 @@ export function localWorkspaceFor(workspaces: readonly WorkspaceRecord[], worktr
   const local = workspaces.filter(ws => !ws.historyOnly && !hostIsRemote(ws))
   const exact = local.find(ws => ws.id.replace(/^(id:|worktree:)/, '') === id)
   if (exact) return exact
-  const paths = local.filter(ws => ws.path && id.endsWith(`::${ws.path}`))
+  const sep = id.indexOf('::')
+  const projectId = sep > 0 ? id.slice(0, sep) : null
+  const paths = local.filter(ws => ws.path && id.endsWith(`::${ws.path}`) &&
+    (!projectId || ws.projectId === projectId || ws.projectId.startsWith('name:') || ws.projectId.startsWith('orphan:')))
   return paths.length === 1 ? paths[0]! : null
 }
 
@@ -363,7 +379,5 @@ export function matchFocus(agents: readonly AgentRecord[], workspaceId: string, 
     const match = candidates[0]!
     if (!match.sessionId || (!focus.nativeSessionId && !focus.orcaSessionId)) return match
   }
-  if (focus.nativeSessionId || focus.orcaSessionId || !focus.terminalId || !focus.tabLabel) return null
-  const sameLabel = local.filter(agent => agent.isLive && agent.title === focus.tabLabel)
-  return sameLabel.length === 1 ? sameLabel[0]! : null
+  return null
 }

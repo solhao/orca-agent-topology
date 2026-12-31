@@ -89,9 +89,11 @@ export function bindChats(
       continue
     }
     const binding = open.get(meta.orcaSessionId)
-    const owner = localWorkspaceFor(workspaces, meta.location?.workspaceId)
+    const historyId = meta.location ? 'history:' + meta.location.workspaceId : null
+    const historyOwner = historyId ? workspaces.find(ws => ws.historyOnly && ws.id === historyId) : undefined
+    const owner = historyOwner ?? localWorkspaceFor(workspaces, meta.location?.workspaceId)
     if (meta.location && (meta.location.executionHostId !== 'local' ||
-        (owner ? owner.id !== agent.workspaceId : 'history:' + meta.location.workspaceId !== agent.workspaceId))) {
+        (owner ? owner.id !== agent.workspaceId : historyId !== agent.workspaceId))) {
       // A moved chat can still appear in the old host/history snapshot.
       // Never rebind an unrelated terminal to another workspace's transcript.
       if (binding && (!agent.terminalId || agent.isHistoryOnly)) continue

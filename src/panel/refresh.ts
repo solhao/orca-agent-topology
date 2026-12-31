@@ -157,8 +157,33 @@ export function createDetailFeed(
         const before = session.older ? previous?.before : undefined
         session.older = false
         let next: SessionDetailResponse
+        let pages = session.pages
         try {
           next = await read(before === undefined ? session.request : { ...session.request, before })
+          if (session !== current) return
+          if (before === undefined && previous && session.pages > 1 && session.request.child) {
+            // Re-validate previously loaded pages from the source so items
+            // hidden or removed within the same epoch disappear on refresh.
+            const targetPages = session.pages
+            let combined = next.items
+            let cursor = next.before
+            let fetched = 1
+            while (fetched < targetPages && cursor !== undefined) {
+              const olderPage = await read({ ...session.request, before: cursor })
+              if (session !== current) return
+              combined = [...olderPage.items, ...combined]
+              fetched++
+              if (olderPage.before === undefined || olderPage.before >= cursor) {
+                cursor = undefined
+                break
+              }
+              cursor = olderPage.before
+            }
+            next = { ...next, items: combined }
+            if (cursor !== undefined) next.before = cursor
+            else delete next.before
+            pages = fetched
+          }
         } catch {
           if (session !== current) return
           if (!session.failed) {
@@ -173,16 +198,8 @@ export function createDetailFeed(
         if (previous && before !== undefined) {
           next = { ...next, items: [...next.items, ...previous.items] }
           session.pages++
-        } else if (previous && session.pages > 1 && session.request.child) {
-          // Keep earlier pages when the live tail overlaps. Never bridge a gap
-          // or retain messages from a rewound journal without overlap.
-          const first = next.items[0]
-          const overlap = first ? previous.items.findIndex(item => item.id === first.id) : -1
-          if (overlap >= 0) {
-            next = { ...next, before: previous.before, items: [...previous.items.slice(0, overlap), ...next.items] }
-          } else {
-            session.pages = 1
-          }
+        } else {
+          session.pages = pages
         }
         if (!session.failed && sameContent(session.detail, next)) continue
         session.detail = next
